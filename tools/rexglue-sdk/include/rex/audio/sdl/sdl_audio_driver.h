@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <cstdio>
 #include <mutex>
 #include <queue>
 #include <stack>
@@ -39,7 +40,12 @@ class SDLAudioDriver : public AudioDriver {
 
   SDL_AudioStream* sdl_stream_ = nullptr;
   bool sdl_initialized_ = false;
+  // Optional raw audio diagnostics belong to this driver and close on shutdown.
+  std::FILE* dump_ = nullptr;
+  std::FILE* dump_timestamps_ = nullptr;
   uint8_t sdl_device_channels_ = 0;
+  // Centre (dialogue) gain for the stereo downmix, from audio_dialogue_level.
+  float stereo_center_gain_ = 0.0f;
 
   static const uint32_t frame_frequency_ = 48000;
   static const uint32_t frame_channels_ = 6;
@@ -55,6 +61,9 @@ class SDLAudioDriver : public AudioDriver {
   uint32_t diag_underrun_frames_ = 0;
   uint32_t diag_submitted_frames_ = 0;
   uint32_t diag_silent_submitted_frames_ = 0;
+  // Queue depth after each submission (sum and minimum).
+  uint64_t diag_queue_sum_ = 0;
+  uint32_t diag_queue_min_ = UINT32_MAX;
 };
 
 }  // namespace rex::audio::sdl

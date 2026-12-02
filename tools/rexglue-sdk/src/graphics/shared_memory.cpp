@@ -14,15 +14,31 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <string>
+#include <vector>
 #include <utility>
 
+#include <fmt/format.h>
 #include <rex/assert.h>
 #include <rex/bit.h>
 #include <rex/cvar.h>
 #include <rex/dbg.h>
 #include <rex/graphics/shared_memory.h>
+#include <rex/graphics/util/bytes_equal.h>
+#include <rex/graphics/util/gpu_page_mask.h>
+#include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/memory.h>
+#include <rex/perf/counter.h>
+
+#if REX_PLATFORM_LINUX
+#include <cxxabi.h>
+#include <dlfcn.h>
+#endif
+
+REXCVAR_DEFINE_BOOL(shared_memory_census, false, "GPU",
+                    "Log which code uses the guest memory mirror on the GPU and how much it "
+                    "uploads, every 600 frames (diagnostics)");
 
 REXCVAR_DEFINE_BOOL(gpu_stream_dynamic_pages, true, "GPU",
                     "Upload vertex and index data in pages the game rewrites every frame on "
@@ -35,13 +51,38 @@ REXCVAR_DEFINE_BOOL(gpu_stream_skip_unchanged, true, "GPU",
                     "uploaded (every upload waits for the GPU to finish all earlier work)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(gpu_stream_after_one_fault, false, "GPU",
+                    "With gpu_stream_dynamic_pages, stream a page after one guest write fault "
+                    "instead of faults in two frames in a row - level streaming rewrites pages "
+                    "once or a few times, and each time costs a fault and a protection change")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 namespace rex::graphics {
+
+namespace {
+// Acquires the global critical region, adding the time spent waiting for
+// another thread to release it to upload_lock_wait_us.
+std::unique_lock<std::recursive_mutex> AcquireGlobalLockTimed(
+    rex::thread::global_critical_region& region) {
+  std::unique_lock<std::recursive_mutex> lock = region.TryAcquire();
+  if (!lock.owns_lock()) {
+    rex::perf::ScopedCounterTimer wait_timer(rex::perf::CounterId::kUploadLockWaitUs);
+    lock.lock();
+  }
+  return lock;
+}
+}  // namespace
 
 // Pages uploaded without being made valid (streamed), for the gpu_wait_stats
 // log. Also, summed over frames: the most uploads of one streamed page in a
 // frame, and how many pages were uploaded more than 8, 16, 32 and 63 times in
 // a frame.
 std::atomic<uint64_t> g_streamed_page_uploads{0};
+// Watch arming (EnablePhysicalMemoryAccessCallbacks calls) by the kind of
+// request: vertex / index data (allow_streamed) or anything else (textures,
+// resolves), for the gpu_wait_stats log.
+std::atomic<uint64_t> g_watch_arms_vertex{0};
+std::atomic<uint64_t> g_watch_arms_other{0};
 std::atomic<uint64_t> g_streamed_page_max_uploads{0};
 std::atomic<uint64_t> g_streamed_pages_over[4] = {};
 // Debugging (REX_CMD_STATS): requests that needed an upload, their requested
@@ -89,6 +130,8 @@ void SharedMemory::ShutdownCommon() {
   streamed_page_shadows_.clear();
 
   FireWatches(0, (kBufferSize - 1) >> page_size_log2_, false);
+  native_index_snapshots_.clear();
+  native_index_snapshot_bytes_ = 0;
   assert_true(global_watches_.empty());
   // No watches now, so no references to the pools accessible by guest threads -
   // safe not to enter the global critical region.
@@ -142,6 +185,12 @@ void SharedMemory::ShutdownCommon() {
 }
 
 void SharedMemory::OnGuestFrameEnd() {
+  if (REXCVAR_GET(shared_memory_census)) {
+    static uint32_t census_frames = 0;
+    if (++census_frames % 600 == 0) {
+      CensusLog();
+    }
+  }
   bool enabled = REXCVAR_GET(gpu_stream_dynamic_pages);
   if (!enabled && !streamed_pages_active_) {
     return;
@@ -171,6 +220,7 @@ void SharedMemory::OnGuestFrameEnd() {
     streamed_pages_frames_ = 0;
     streamed_page_shadows_.clear();
   }
+  bool after_one_fault = REXCVAR_GET(gpu_stream_after_one_fault);
   for (uint32_t i = 0; i < num_system_page_flags_; ++i) {
     uint64_t faulted = system_page_flags_faulted_[i];
     if (reset) {
@@ -178,7 +228,8 @@ void SharedMemory::OnGuestFrameEnd() {
       system_page_flags_streamed_blocked_[i] = 0;
     } else {
       system_page_flags_streamed_[i] |=
-          faulted & system_page_flags_faulted_previous_[i] & ~system_page_flags_streamed_blocked_[i];
+          faulted & (after_one_fault ? UINT64_MAX : system_page_flags_faulted_previous_[i]) &
+          ~system_page_flags_streamed_blocked_[i];
     }
     system_page_flags_faulted_previous_[i] = faulted;
     system_page_flags_faulted_[i] = 0;
@@ -221,8 +272,8 @@ void SharedMemory::InvalidateAllPages() {
   auto global_lock = global_critical_region_.Acquire();
 
   if (num_system_page_flags_) {
-    std::memset(system_page_flags_valid_.data(), 0,
-                num_system_page_flags_ * sizeof(uint64_t));
+    for (auto& word : system_page_flags_valid_)
+      draw_util::StoreGpuPageValidity(word, 0);
     std::memset(system_page_flags_valid_and_gpu_written_.data(), 0,
                 num_system_page_flags_ * sizeof(uint64_t));
   }
@@ -239,7 +290,8 @@ void SharedMemory::SetSystemPageBlocksValidWithGpuDataWritten() {
   auto global_lock = global_critical_region_.Acquire();
 
   for (uint32_t i = 0; i < num_system_page_flags_; ++i) {
-    system_page_flags_valid_[i] = system_page_flags_valid_and_gpu_written_[i];
+    draw_util::StoreGpuPageValidity(system_page_flags_valid_[i],
+                                    system_page_flags_valid_and_gpu_written_[i]);
   }
 }
 
@@ -247,6 +299,8 @@ void SharedMemory::ClearCache() {
   streamed_page_shadows_.clear();
   // Keeping GPU-written data, so "invalidated by GPU".
   FireWatches(0, (kBufferSize - 1) >> page_size_log2_, true);
+  native_index_snapshots_.clear();
+  native_index_snapshot_bytes_ = 0;
   // No watches now, so no references to the pools accessible by guest threads -
   // safe not to enter the global critical region.
   watch_node_first_free_ = nullptr;
@@ -262,6 +316,86 @@ void SharedMemory::ClearCache() {
   }
   watch_range_pools_.clear();
   SetSystemPageBlocksValidWithGpuDataWritten();
+}
+
+std::shared_ptr<const std::vector<uint8_t>> SharedMemory::SnapshotNativeGpuIndices(
+    uint32_t start, uint32_t length, bool& newly_downloaded) {
+  newly_downloaded = false;
+  if (!length || ((start | length) & 3) || start >= kBufferSize || length > kBufferSize - start)
+    return {};
+  auto lock = global_critical_region_.Acquire();
+  auto containing = native_index_snapshots_.end();
+  for (auto it = native_index_snapshots_.end(); it != native_index_snapshots_.begin();) {
+    --it;
+    const auto& snapshot = *it;
+    if (!snapshot->valid || snapshot->start > start ||
+        uint64_t(start) + length > uint64_t(snapshot->start) + snapshot->bytes->size())
+      continue;
+    if (snapshot->start == start && snapshot->bytes->size() == length) {
+      auto bytes = snapshot->bytes;
+      std::rotate(it, it + 1, native_index_snapshots_.end());
+      return bytes;
+    }
+    if (containing == native_index_snapshots_.end() ||
+        snapshot->bytes->size() < (*containing)->bytes->size())
+      containing = it;
+  }
+  if (!WatchCpuMemoryRange(start, length))
+    return {};
+  auto snapshot = std::make_unique<NativeIndexSnapshot>();
+  snapshot->start = start;
+  if (containing != native_index_snapshots_.end()) {
+    // The common lock keeps writes from invalidating this immutable version
+    // while a smaller draw takes its own bytes. Avoid another GPU completion
+    // wait for data already downloaded from the same still-current owner.
+    const auto& source = *containing;
+    auto first = source->bytes->begin() + (start - source->start);
+    snapshot->bytes = std::make_shared<std::vector<uint8_t>>(first, first + length);
+    std::rotate(containing, containing + 1, native_index_snapshots_.end());
+  } else {
+    snapshot->bytes = std::make_shared<std::vector<uint8_t>>(length);
+    if (!DownloadNativeGpuIndices(start, *snapshot->bytes))
+      return {};
+    newly_downloaded = true;
+    ++native_index_download_count_;
+  }
+  // The cache budget limits retention, not which valid native streams can be
+  // converted. An oversized immutable version lives with its current consumer.
+  if (length > (8u << 20))
+    return snapshot->bytes;
+  // Invalid versions cannot serve another draw. Retained callers still own
+  // their bytes independently, so reclaim these before evicting a live entry.
+  std::erase_if(native_index_snapshots_, [&](const auto& old) {
+    if (old->valid)
+      return false;
+    if (old->watch)
+      UnwatchMemoryRange(old->watch);
+    native_index_snapshot_bytes_ -= old->bytes->size();
+    return true;
+  });
+  // Keep the downloaded bytes immutable. Writes cancel only the cache entry;
+  // a caller may still be converting the preceding version's indices.
+  while (!native_index_snapshots_.empty() && (native_index_snapshots_.size() >= 64 ||
+                                              native_index_snapshot_bytes_ + length > (8u << 20))) {
+    auto& old = native_index_snapshots_.front();
+    if (old->watch)
+      UnwatchMemoryRange(old->watch);
+    native_index_snapshot_bytes_ -= old->bytes->size();
+    native_index_snapshots_.pop_front();
+  }
+  snapshot->valid = true;
+  snapshot->watch = WatchMemoryRange(
+      start, length,
+      [](const std::unique_lock<std::recursive_mutex>&, void*, void* data, uint64_t, bool) {
+        auto* entry = static_cast<NativeIndexSnapshot*>(data);
+        entry->valid = false;
+        entry->watch = nullptr;
+      },
+      nullptr, snapshot.get(), 0);
+  auto bytes = snapshot->bytes;
+  native_index_snapshot_bytes_ += length;
+  native_index_snapshots_.push_back(std::move(snapshot));
+  return bytes;
 }
 
 SharedMemory::GlobalWatchHandle SharedMemory::RegisterGlobalWatch(GlobalWatchCallback callback,
@@ -398,12 +532,78 @@ void SharedMemory::FireWatchesLocked(const std::unique_lock<std::recursive_mutex
   }
 }
 
+bool SharedMemory::WatchCpuMemoryRange(uint32_t start, uint32_t length) {
+  if (!length || start >= kBufferSize || length > kBufferSize - start ||
+      !memory_invalidation_callback_handle_) {
+    return false;
+  }
+  memory().EnablePhysicalMemoryAccessCallbacks(start, length, true, false);
+  return true;
+}
+
+void SharedMemory::InvalidateCpuMemoryRangeForTrace(uint32_t start, uint32_t length) {
+  if (length && !IsRangeGpuWritten(start, length)) {
+    FireWatches(start >> page_size_log2_, (start + length - 1) >> page_size_log2_, false);
+  }
+}
+
+bool SharedMemory::IsRangeGpuWritten(uint32_t start, uint32_t length) {
+  if (!length) {
+    return false;
+  }
+  if (start >= kBufferSize || length > kBufferSize - start) {
+    return true;
+  }
+  auto global_lock = global_critical_region_.Acquire();
+  uint32_t page_first = start >> page_size_log2_;
+  uint32_t page_last = (start + length - 1) >> page_size_log2_;
+  for (uint32_t block = page_first >> 6; block <= (page_last >> 6); ++block) {
+    uint64_t mask = UINT64_MAX;
+    if (block == (page_first >> 6)) {
+      mask &= UINT64_MAX << (page_first & 63);
+    }
+    if (block == (page_last >> 6)) {
+      mask &= UINT64_MAX >> (63 - (page_last & 63));
+    }
+    if (system_page_flags_valid_and_gpu_written_[block] & mask) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool SharedMemory::GetGpuWrittenPages(uint32_t start, std::span<uint8_t> pages) {
+  if (pages.empty())
+    return true;
+  if (start >= kBufferSize || (start & ((1u << page_size_log2_) - 1)) ||
+      pages.size() > ((kBufferSize - start) >> page_size_log2_))
+    return false;
+  auto global_lock = global_critical_region_.Acquire();
+  return draw_util::CopyGpuWrittenPages(system_page_flags_valid_and_gpu_written_,
+                                        start >> page_size_log2_, pages);
+}
+
+bool SharedMemory::IsAnyGpuWrittenPage(uint32_t start, std::span<const uint8_t> valid_pages) {
+  if (valid_pages.empty())
+    return false;
+  if (start >= kBufferSize || (start & ((1u << page_size_log2_) - 1)) ||
+      valid_pages.size() > ((kBufferSize - start) >> page_size_log2_))
+    return draw_util::AnyPageFlagSet(valid_pages);
+  auto global_lock = global_critical_region_.Acquire();
+  return draw_util::AnyGpuWrittenPage(system_page_flags_valid_and_gpu_written_,
+                                      start >> page_size_log2_, valid_pages);
+}
+
 void SharedMemory::RangeWrittenByGpu(uint32_t start, uint32_t length) {
   if (length == 0 || start >= kBufferSize) {
     return;
   }
   length = std::min(length, kBufferSize - start);
   uint32_t end = start + length - 1;
+  if (!FlushGpuWrittenRange(start, length, true)) {
+    REXGPU_ERROR("Shared memory: failed to preserve native GPU data before a write");
+    return;
+  }
   uint32_t page_first = start >> page_size_log2_;
   uint32_t page_last = end >> page_size_log2_;
 
@@ -447,7 +647,7 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length, bool written_
   const bool skip_streamed = upload_allow_streamed_ && !written_by_gpu;
   bool any_streamed = false;
   {
-    auto global_lock = global_critical_region_.Acquire();
+    auto global_lock = AcquireGlobalLockTimed(global_critical_region_);
 
     for (uint32_t i = valid_block_first; i <= valid_block_last; ++i) {
       uint64_t range_bits = UINT64_MAX;
@@ -482,7 +682,10 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length, bool written_
                                             std::memory_order_relaxed);
         }
       }
-      system_page_flags_valid_[i] |= valid_bits;
+      auto& validity = system_page_flags_valid_[i];
+      draw_util::StoreGpuPageValidity(
+          validity,
+          draw_util::LoadGpuPageValidity(validity, std::memory_order_relaxed) | valid_bits);
       uint64_t& gpu_written = system_page_flags_valid_and_gpu_written_[i];
       gpu_written = written_by_gpu ? (gpu_written | valid_bits) : (gpu_written & ~range_bits);
     }
@@ -490,6 +693,8 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length, bool written_
 
   if (memory_invalidation_callback_handle_) {
     if (!any_streamed) {
+      (upload_allow_streamed_ ? g_watch_arms_vertex : g_watch_arms_other)
+          .fetch_add(1, std::memory_order_relaxed);
       memory().EnablePhysicalMemoryAccessCallbacks(
           valid_page_first << page_size_log2_,
           (valid_page_last - valid_page_first + 1) << page_size_log2_, true, false);
@@ -506,6 +711,7 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length, bool written_
             run_first = page;
           }
         } else if (run_first != UINT32_MAX) {
+          g_watch_arms_vertex.fetch_add(1, std::memory_order_relaxed);
           memory().EnablePhysicalMemoryAccessCallbacks(
               run_first << page_size_log2_, (page - run_first) << page_size_log2_, true, false);
           run_first = UINT32_MAX;
@@ -537,10 +743,145 @@ void SharedMemory::UnlinkWatchRange(WatchRange* range) {
   watch_range_first_free_ = range;
 }
 
+namespace {
+// shared_memory_census: callers of the guest memory mirror, keyed by return
+// address and kind (0 for requests, 1 + VulkanSharedMemory::Usage for uses).
+struct CensusSlot {
+  std::atomic<uint64_t> key{0};
+  std::atomic<uint64_t> calls{0};
+  std::atomic<uint64_t> bytes{0};
+  std::atomic<uint64_t> uploaded{0};
+};
+constexpr size_t kCensusSlots = 512;
+CensusSlot g_census[kCensusSlots];
+// The requester the next upload is attributed to.
+thread_local CensusSlot* g_census_current = nullptr;
+// RequestRange's own caller, for the RequestRanges it forwards to.
+thread_local const void* g_census_caller = nullptr;
+
+CensusSlot* CensusSlotFor(const void* caller, uint32_t kind) {
+  // User-space addresses leave the top byte free for the kind.
+  uint64_t key = uint64_t(reinterpret_cast<uintptr_t>(caller)) ^ (uint64_t(kind + 1) << 56);
+  size_t index = size_t((key ^ (key >> 29)) * 0x9E3779B97F4A7C15ull >> 55) % kCensusSlots;
+  for (size_t i = 0; i < kCensusSlots; ++i) {
+    CensusSlot& slot = g_census[(index + i) % kCensusSlots];
+    uint64_t current = slot.key.load(std::memory_order_relaxed);
+    if (current == key) {
+      return &slot;
+    }
+    if (!current) {
+      if (slot.key.compare_exchange_strong(current, key) || current == key) {
+        return &slot;
+      }
+    }
+  }
+  return nullptr;
+}
+}  // namespace
+
+const void*& SharedMemory::CensusTrigger() {
+  static thread_local const void* trigger = nullptr;
+  return trigger;
+}
+
+std::string SharedMemory::DescribeCodeAddress(const void* address) {
+  std::string name = fmt::format("{}", address);
+#if REX_PLATFORM_LINUX
+  Dl_info info;
+  if (dladdr(address, &info) && info.dli_sname) {
+    int status = 0;
+    char* demangled = abi::__cxa_demangle(info.dli_sname, nullptr, nullptr, &status);
+    name = fmt::format("{}+{:#x}", demangled && !status ? demangled : info.dli_sname,
+                       reinterpret_cast<uintptr_t>(address) -
+                           reinterpret_cast<uintptr_t>(info.dli_saddr));
+    std::free(demangled);
+  }
+#endif
+  return name;
+}
+
+bool SharedMemory::CensusEnabled() {
+  return REXCVAR_GET(shared_memory_census);
+}
+
+void SharedMemory::CensusRecord(const void* caller, uint32_t kind, uint64_t bytes) {
+  if (CensusSlot* slot = CensusSlotFor(caller, kind)) {
+    slot->calls.fetch_add(1, std::memory_order_relaxed);
+    slot->bytes.fetch_add(bytes, std::memory_order_relaxed);
+  }
+}
+
+void SharedMemory::CensusLog() {
+  struct Line {
+    uint64_t key, calls, bytes, uploaded;
+  };
+  std::vector<Line> lines;
+  for (CensusSlot& slot : g_census) {
+    uint64_t calls = slot.calls.exchange(0, std::memory_order_relaxed);
+    if (calls) {
+      lines.push_back({slot.key.load(std::memory_order_relaxed), calls,
+                       slot.bytes.exchange(0, std::memory_order_relaxed),
+                       slot.uploaded.exchange(0, std::memory_order_relaxed)});
+    }
+  }
+  std::sort(lines.begin(), lines.end(), [](const Line& a, const Line& b) {
+    return a.calls > b.calls;
+  });
+  REXGPU_INFO("[mirror-census] {} callers in the last 600 frames", lines.size());
+  for (const Line& line : lines) {
+    uint32_t kind = uint32_t(line.key >> 56) - 1;
+    std::string name = DescribeCodeAddress(
+        reinterpret_cast<const void*>(uintptr_t(line.key & ((uint64_t(1) << 56) - 1))));
+    std::string label = kind >= kCensusKindScaledRead
+                            ? std::string(kind == kCensusKindScaledRead    ? "scaled-read"
+                                          : kind == kCensusKindScaledWrite ? "scaled-write"
+                                          : kind == kCensusKindWriteBack   ? "writeback"
+                                                                           : "scaled-writeback")
+                        : kind ? fmt::format("use{}", kind - 1)
+                               : std::string("request");
+    REXGPU_INFO("[mirror-census] {} {:7} calls {:12} bytes {:10} uploaded  {}", label, line.calls,
+                line.bytes, line.uploaded, name.substr(0, 160));
+  }
+}
+
 bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, size_t count,
                                  bool allow_streamed) {
+  rex::perf::ScopedCounterTimer upload_timer(rex::perf::CounterId::kCpUploadUs);
+  g_census_current = nullptr;
+  // Attributes copies of native resolve results into the mirror to the
+  // requester (see CensusTrigger).
+  struct CensusTriggerScope {
+    const void* previous = nullptr;
+    bool set = false;
+    void Set(const void* caller) {
+      previous = CensusTrigger();
+      CensusTrigger() = caller;
+      set = true;
+    }
+    ~CensusTriggerScope() {
+      if (set) {
+        CensusTrigger() = previous;
+      }
+    }
+  } census_trigger;
+  if (REXCVAR_GET(shared_memory_census) && ranges && count) {
+    uint64_t requested = 0;
+    for (size_t i = 0; i < count; ++i) {
+      requested += ranges[i].second;
+    }
+    const void* caller = g_census_caller ? g_census_caller : __builtin_return_address(0);
+    census_trigger.Set(caller);
+    g_census_current = CensusSlotFor(caller, 0);
+    if (g_census_current) {
+      g_census_current->calls.fetch_add(1, std::memory_order_relaxed);
+      g_census_current->bytes.fetch_add(requested, std::memory_order_relaxed);
+    }
+  }
   if (ranges == nullptr || !count) {
     return true;
+  }
+  if (!EnsureHostBuffer()) {
+    return false;
   }
 
   // A single range needs no merging, so it skips the heap-allocated, sorted
@@ -554,6 +895,9 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
       return true;
     }
     if (ranges[0].first > kBufferSize || (kBufferSize - ranges[0].first) < ranges[0].second) {
+      return false;
+    }
+    if (!FlushGpuWrittenRange(ranges[0].first, ranges[0].second)) {
       return false;
     }
     SCOPE_profile_cpu_f("gpu");
@@ -605,6 +949,9 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
   merged_ranges.resize(merged_write + 1);
 
   for (const std::pair<uint32_t, uint32_t>& range : merged_ranges) {
+    if (!FlushGpuWrittenRange(range.first, range.second)) {
+      return false;
+    }
     if (!EnsureHostGpuMemoryAllocated(range.first, range.second)) {
       return false;
     }
@@ -622,10 +969,9 @@ bool SharedMemory::RequestValidatedRanges(const std::pair<uint32_t, uint32_t>* m
                                           bool allow_streamed) {
   // Fast path: if everything requested is already valid, nothing has to be
   // uploaded and the global lock can be skipped entirely. Reading the flags
-  // without the lock is safe because the storage never moves and every writer
-  // holds the lock -- the worst case is racing an invalidation that is being
-  // applied right now, which the locked re-check below (taken whenever any
-  // page reads invalid) resolves.
+  // without the lock uses atomic words in stable storage. Writers serialize
+  // updates under the common lock and publish them with release stores. If
+  // any page reads invalid, the locked scan below finds the upload ranges.
   uint64_t* valid_flags = valid_flags_.load(std::memory_order_acquire);
   if (valid_flags) {
     bool all_valid = true;
@@ -639,7 +985,7 @@ bool SharedMemory::RequestValidatedRanges(const std::pair<uint32_t, uint32_t>* m
       uint32_t block_first = page_first >> 6;
       uint32_t block_last = page_last >> 6;
       for (uint32_t i = block_first; i <= block_last; ++i) {
-        uint64_t block_valid = valid_flags[i];
+        uint64_t block_valid = draw_util::LoadGpuPageValidity(valid_flags[i]);
         if (i == block_first) {
           uint64_t block_before = (uint64_t(1) << (page_first & 63)) - 1;
           block_valid |= block_before;
@@ -666,6 +1012,7 @@ bool SharedMemory::RequestValidatedRanges(const std::pair<uint32_t, uint32_t>* m
     }
   }
 
+  rex::perf::ScopedCounterTimer scan_timer(rex::perf::CounterId::kUploadScanUs);
   upload_ranges_.clear();
   auto append_upload_range = [this](uint32_t page_start, uint32_t page_count) {
     if (!page_count) {
@@ -681,7 +1028,7 @@ bool SharedMemory::RequestValidatedRanges(const std::pair<uint32_t, uint32_t>* m
     upload_ranges_.emplace_back(page_start, page_count);
   };
   {
-    auto global_lock = global_critical_region_.Acquire();
+    auto global_lock = AcquireGlobalLockTimed(global_critical_region_);
     for (size_t range_index = 0; range_index < merged_count; ++range_index) {
       const std::pair<uint32_t, uint32_t>& range = merged_ranges[range_index];
       uint32_t page_first = range.first >> page_size_log2_;
@@ -690,7 +1037,8 @@ bool SharedMemory::RequestValidatedRanges(const std::pair<uint32_t, uint32_t>* m
       uint32_t block_last = page_last >> 6;
       uint32_t range_start = UINT32_MAX;
       for (uint32_t i = block_first; i <= block_last; ++i) {
-        uint64_t block_valid = system_page_flags_valid_[i];
+        uint64_t block_valid =
+            draw_util::LoadGpuPageValidity(system_page_flags_valid_[i], std::memory_order_relaxed);
         // Consider pages in the block outside the requested range valid.
         if (i == block_first) {
           uint64_t block_before = (uint64_t(1) << (page_first & 63)) - 1;
@@ -738,6 +1086,7 @@ bool SharedMemory::RequestValidatedRanges(const std::pair<uint32_t, uint32_t>* m
                     uint32_t(merged_count));
   COUNT_profile_set("gpu/shared_memory/request_ranges_upload_count",
                     uint32_t(upload_ranges_.size()));
+  scan_timer.Stop();
 
   if (upload_ranges_.empty()) {
     return true;
@@ -776,6 +1125,14 @@ bool SharedMemory::RequestValidatedRanges(const std::pair<uint32_t, uint32_t>* m
       }
     }
   }
+  if (g_census_current) {
+    uint64_t uploaded_pages = 0;
+    for (const auto& upload_range : upload_ranges_) {
+      uploaded_pages += upload_range.second;
+    }
+    g_census_current->uploaded.fetch_add(uploaded_pages << page_size_log2_,
+                                         std::memory_order_relaxed);
+  }
   bool uploaded = UploadRanges(upload_ranges_);
   upload_allow_streamed_ = false;
   return uploaded;
@@ -803,8 +1160,9 @@ void SharedMemory::DropUnchangedStreamedPages(const std::pair<uint32_t, uint32_t
             uint32_t compare_start = std::max(ranges[i].first, page_start);
             uint32_t compare_end = std::min(ranges[i].first + ranges[i].second, page_end);
             if (compare_start < compare_end &&
-                std::memcmp(guest + (compare_start - page_start),
-                            shadow + (compare_start - page_start), compare_end - compare_start)) {
+                !draw_util::BytesEqual(guest + (compare_start - page_start),
+                                       shadow + (compare_start - page_start),
+                                       compare_end - compare_start)) {
               unchanged = false;
             }
           }
@@ -846,6 +1204,8 @@ void SharedMemory::EraseStreamedPageShadows(uint32_t page_first, uint32_t page_l
 }
 
 void SharedMemory::CopyPagesForUpload(uint32_t page_first, uint32_t page_count, uint8_t* dest) {
+  rex::perf::ScopedCounterTimer copy_timer(rex::perf::CounterId::kUploadCopyUs);
+  PERF_counter_add(kUploadBytes, int64_t(page_count) << page_size_log2_);
   const uint8_t* source = memory().TranslatePhysical(page_first << page_size_log2_);
   if (!upload_allow_streamed_ || !REXCVAR_GET(gpu_stream_skip_unchanged)) {
     std::memcpy(dest, source, size_t(page_count) << page_size_log2_);
@@ -881,7 +1241,10 @@ void SharedMemory::CopyPagesForUpload(uint32_t page_first, uint32_t page_count, 
 
 bool SharedMemory::RequestRange(uint32_t start, uint32_t length, bool allow_streamed) {
   std::pair<uint32_t, uint32_t> range(start, length);
-  return RequestRanges(&range, 1, allow_streamed);
+  g_census_caller = __builtin_return_address(0);
+  bool result = RequestRanges(&range, 1, allow_streamed);
+  g_census_caller = nullptr;
+  return result;
 }
 
 std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallbackThunk(
@@ -940,7 +1303,10 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
     if (i == block_last && (page_last & 63) != 63) {
       invalidate_bits &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
     }
-    system_page_flags_valid_[i] &= ~invalidate_bits;
+    auto& validity = system_page_flags_valid_[i];
+    draw_util::StoreGpuPageValidity(
+        validity,
+        draw_util::LoadGpuPageValidity(validity, std::memory_order_relaxed) & ~invalidate_bits);
     system_page_flags_valid_and_gpu_written_[i] &= ~invalidate_bits;
   }
 
@@ -970,9 +1336,10 @@ void SharedMemory::PrepareForTraceDownload() {
   uint32_t gpu_written_range_start = UINT32_MAX;
   auto global_lock = global_critical_region_.Acquire();
   for (uint32_t i = 0; i < num_system_page_flags_; ++i) {
-    uint64_t previously_valid_block = system_page_flags_valid_[i];
+    uint64_t previously_valid_block =
+        draw_util::LoadGpuPageValidity(system_page_flags_valid_[i], std::memory_order_relaxed);
     uint64_t gpu_written_block = system_page_flags_valid_and_gpu_written_[i];
-    system_page_flags_valid_[i] = gpu_written_block;
+    draw_util::StoreGpuPageValidity(system_page_flags_valid_[i], gpu_written_block);
 
     // Fire watches on the invalidated pages.
     uint64_t fire_watches_block = previously_valid_block & ~gpu_written_block;

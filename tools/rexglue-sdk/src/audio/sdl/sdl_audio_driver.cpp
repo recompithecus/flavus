@@ -11,7 +11,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <cstring>
+#include <string>
 
 #include <rex/assert.h>
 #include <rex/audio/conversion.h>
@@ -24,7 +26,24 @@
 #include <rex/platform.h>
 #include <SDL3/SDL.h>
 
+#if REX_PLATFORM_WIN32
+#include <windows.h>
+#endif
+
 REXCVAR_DEFINE_BOOL(audio_mute, false, "Audio", "Mute audio output");
+REXCVAR_DEFINE_DOUBLE(audio_dialogue_level, 1.0, "Audio",
+                      "Level of the centre channel, which carries the dialogue, when the 5.1 mix "
+                      "is folded down to stereo: 1 = as the Xbox 360 does it, higher = clearer voices")
+    .range(0.5, 2.0)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+// Diagnostics: every frame the game submits, raw (256 samples x 6 channels,
+// big-endian float, channel after channel), and in <file>.ts the
+// monotonic nanosecond timestamp of each, for measuring gaps without listening.
+REXCVAR_DEFINE_STRING(
+    audio_dump_file, "", "Audio",
+    "Write every submitted audio frame (raw 6 x 256 big-endian floats) to this file, "
+    "and uint64 nanosecond timestamps to <file>.ts; empty = off")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(audio_log_underruns, false, "Audio",
                     "Log how many played frames were silence because no frame was queued, and how "
                     "many frames the game submitted were entirely silent (diagnostic)");
@@ -42,11 +61,20 @@ SDLAudioDriver::~SDLAudioDriver() {
 bool SDLAudioDriver::Initialize() {
   // Prevent SDL from interfering with timer resolution (causes FPS drops)
   SDL_SetHintWithPriority(SDL_HINT_TIMER_RESOLUTION, "0", SDL_HINT_OVERRIDE);
+#if REX_PLATFORM_WIN32
+  // SDL applies the hint by ending the 1 ms period it began when it started,
+  // and timeEndPeriod withdraws the process's timer resolution request as a
+  // whole, the one the app made at startup included. From here on every sleep
+  // and plain waitable timer of the process ran at the default 15.6 ms: the
+  // game's 10 ms timers 64 times a second instead of 100, Sleep(1) 15.5 ms,
+  // 30 fps vblanks 31 or 47 ms apart. Ask for it again.
+  rex::thread::RequestHighResolutionTimer();
+#endif
 
   // Set audio category for proper OS audio handling
   SDL_SetHint(SDL_HINT_AUDIO_CATEGORY, "playback");
 
-#if REX_PLATFORM_LINUX
+#if REX_PLATFORM_GNU_LINUX
   // HAND PATCH: SDL's default audio driver auto-probe can land on "jack"
   // before ever trying pipewire/pulseaudio, and if no real JACK server is
   // reachable (common -- SteamOS runs PipeWire, whose JACK-compatibility
@@ -64,7 +92,7 @@ bool SDLAudioDriver::Initialize() {
   SDL_SetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING, "rexglue");
 
   if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
-#if REX_PLATFORM_LINUX
+#if REX_PLATFORM_GNU_LINUX
     // The steered driver list can itself be wrong on unusual setups (e.g. a
     // bare ALSA-less system). Fall back to SDL's own probe order before
     // giving up on audio entirely.
@@ -85,12 +113,38 @@ bool SDLAudioDriver::Initialize() {
   desired_spec.freq = frame_frequency_;
   desired_spec.format = SDL_AUDIO_F32LE;
   desired_spec.channels = frame_channels_;
-  sdl_device_channels_ = frame_channels_;
+#if REX_PLATFORM_ANDROID
+  // AAudio may accept a six-channel stream on a phone with stereo speakers.
+  // Its reported format is that stream's format, not a count of physical
+  // speakers. Fold the game's centre/dialogue channel into stereo here instead
+  // of depending on the phone's surround routing. SDL still handles mono and
+  // Bluetooth devices from this stereo source.
+  desired_spec.channels = 2;
+#endif
+  sdl_device_channels_ = desired_spec.channels;
+  stereo_center_gain_ = conversion::kStereoCenterGain *
+                        float(std::clamp(REXCVAR_GET(audio_dialogue_level), 0.5, 2.0));
   sdl_stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &desired_spec,
                                           SDLCallback, this);
   if (!sdl_stream_) {
-    REXAPU_ERROR("SDL_OpenAudioDeviceStream() failed: {}", SDL_GetError());
-    return false;
+    // No output device (none connected, or a TV or receiver that is off).
+    // Without a stream nothing consumes the game's frames and the game hangs
+    // at startup, so play on SDL's dummy driver instead, which consumes them
+    // in real time without sound.
+    REXAPU_WARN("SDL_OpenAudioDeviceStream() failed: {}; continuing without sound",
+                SDL_GetError());
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
+    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+      REXAPU_ERROR("SDL dummy audio failed to start: {}", SDL_GetError());
+      return false;
+    }
+    sdl_stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &desired_spec,
+                                            SDLCallback, this);
+    if (!sdl_stream_) {
+      REXAPU_ERROR("SDL_OpenAudioDeviceStream() failed on dummy audio: {}", SDL_GetError());
+      return false;
+    }
   }
 
   SDL_AudioDeviceID sdl_device = SDL_GetAudioStreamDevice(sdl_stream_);
@@ -104,7 +158,7 @@ bool SDLAudioDriver::Initialize() {
     obtained_spec = desired_spec;
   }
 
-  if (obtained_spec.channels == 2) {
+  if (obtained_spec.channels == 2 && desired_spec.channels != 2) {
     SDL_DestroyAudioStream(sdl_stream_);
     sdl_stream_ = nullptr;
     desired_spec.channels = 2;
@@ -126,7 +180,30 @@ bool SDLAudioDriver::Initialize() {
     REXAPU_ERROR("SDL_ResumeAudioDevice() failed: {}", SDL_GetError());
     return false;
   }
+#if REX_PLATFORM_ANDROID
+  int device_frames = 0;
+  if (SDL_GetAudioDeviceFormat(sdl_device, &obtained_spec, &device_frames)) {
+    REXAPU_INFO("[audio-device] {}: {} Hz, {} device channels, {} device frames; mixer {} Hz, "
+                "{} output channels, centre gain {:.3f}",
+                SDL_GetCurrentAudioDriver(), obtained_spec.freq, obtained_spec.channels,
+                device_frames, uint32_t(frame_frequency_), sdl_device_channels_,
+                stereo_center_gain_);
+  }
+#endif
 
+  const std::string dump_path = REXCVAR_GET(audio_dump_file);
+  if (!dump_path.empty()) {
+    dump_ = std::fopen(dump_path.c_str(), "wb");
+    dump_timestamps_ = std::fopen((dump_path + ".ts").c_str(), "wb");
+    if (!dump_ || !dump_timestamps_) {
+      REXAPU_WARN("Could not open audio dump '{}'; dumping disabled", dump_path);
+      if (dump_)
+        std::fclose(dump_);
+      if (dump_timestamps_)
+        std::fclose(dump_timestamps_);
+      dump_ = dump_timestamps_ = nullptr;
+    }
+  }
   return true;
 }
 
@@ -145,6 +222,17 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
 
   std::memcpy(output_frame, input_frame, frame_samples_ * sizeof(float));
 
+  if (dump_ && dump_timestamps_) {
+    const uint64_t now = SDL_GetTicksNS();
+    if (std::fwrite(input_frame, sizeof(float), frame_samples_, dump_) != frame_samples_ ||
+        std::fwrite(&now, sizeof(now), 1, dump_timestamps_) != 1) {
+      REXAPU_WARN("Audio dump write failed; stopping the dump");
+      std::fclose(dump_);
+      std::fclose(dump_timestamps_);
+      dump_ = dump_timestamps_ = nullptr;
+    }
+  }
+
   bool log_underruns = REXCVAR_GET(audio_log_underruns);
   bool silent_frame = false;
   if (log_underruns) {
@@ -152,37 +240,58 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
                                [](float sample) { return sample == 0.0f; });
   }
 
-  static uint32_t sdl_submit_count = 0;
-  if (sdl_submit_count < 10) {
-    REXAPU_DEBUG("SDLAudioDriver::SubmitFrame: frame_ptr={:08X} queued_count={}", frame_ptr,
-                 frames_queued_.size() + 1);
-    sdl_submit_count++;
-  }
-
+  std::array<uint32_t, 5> diagnostic = {};
+  double queue_average = 0.0;
+  uint32_t queue_minimum = 0;
+  bool report = false;
+  size_t queued_count;
   {
     std::unique_lock<std::mutex> guard(frames_mutex_);
     frames_queued_.push(output_frame);
-    PROFILE_BUFFER_QUEUE_DEPTH(static_cast<int64_t>(frames_queued_.size()));
+    queued_count = frames_queued_.size();
+    PROFILE_BUFFER_QUEUE_DEPTH(static_cast<int64_t>(queued_count));
     if (log_underruns) {
       diag_silent_submitted_frames_ += uint32_t(silent_frame);
-      // About every 5 seconds, logged from the submitting thread rather than
-      // the realtime audio callback.
+      diag_queue_sum_ += queued_count;
+      diag_queue_min_ = std::min<uint32_t>(diag_queue_min_, uint32_t(queued_count));
+      // Snapshot under the lock, then log outside it so the realtime
+      // callback never waits for a file or terminal write.
       if (++diag_submitted_frames_ >= 960) {
-        REXAPU_INFO(
-            "[audio-diag] played {} frames: {} silence (nothing queued); submitted {}: {} all "
-            "zero; queued now {}",
-            diag_played_frames_, diag_underrun_frames_, diag_submitted_frames_,
-            diag_silent_submitted_frames_, frames_queued_.size());
+        diagnostic = {diag_played_frames_, diag_underrun_frames_, diag_submitted_frames_,
+                      diag_silent_submitted_frames_, uint32_t(queued_count)};
+        queue_average = double(diag_queue_sum_) / diag_submitted_frames_;
+        queue_minimum = diag_queue_min_;
+        diag_queue_sum_ = 0;
+        diag_queue_min_ = UINT32_MAX;
         diag_played_frames_ = 0;
         diag_underrun_frames_ = 0;
         diag_submitted_frames_ = 0;
         diag_silent_submitted_frames_ = 0;
+        report = true;
       }
     }
+  }
+  static uint32_t sdl_submit_count = 0;
+  if (sdl_submit_count < 10) {
+    ++sdl_submit_count;
+    REXAPU_DEBUG("SDLAudioDriver::SubmitFrame: frame_ptr={:08X} queued_count={}", frame_ptr,
+                 queued_count);
+  }
+  if (report) {
+    REXAPU_INFO(
+        "[audio-diag] played {} frames: {} silence (nothing queued); submitted {}: {} all "
+        "zero; queued now {}, avg {:.1f}, min {}",
+        diagnostic[0], diagnostic[1], diagnostic[2], diagnostic[3], diagnostic[4], queue_average,
+        queue_minimum);
   }
 }
 
 void SDLAudioDriver::Shutdown() {
+  if (dump_)
+    std::fclose(dump_);
+  if (dump_timestamps_)
+    std::fclose(dump_timestamps_);
+  dump_ = dump_timestamps_ = nullptr;
   if (sdl_stream_) {
     SDL_DestroyAudioStream(sdl_stream_);
     sdl_stream_ = nullptr;
@@ -219,51 +328,52 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
     return;
   }
   while (additional_amount > 0) {
-    static uint32_t sdl_callback_count = 0;
-    std::unique_lock<std::mutex> guard(driver->frames_mutex_);
-    if (driver->frames_queued_.empty()) {
-      if (sdl_callback_count < 10) {
-        REXAPU_DEBUG("SDLCallback: no frames queued (silence)");
-        sdl_callback_count++;
-      }
-      std::memset(data, 0, len);
-      ++driver->diag_played_frames_;
-      ++driver->diag_underrun_frames_;
-      if (!SDL_PutAudioStreamData(stream, data, len)) {
-        REXAPU_ERROR("SDL_PutAudioStreamData() failed while filling silence: {}", SDL_GetError());
-        break;
-      }
-      additional_amount -= len;
-    } else {
-      auto buffer = driver->frames_queued_.front();
-      driver->frames_queued_.pop();
-      ++driver->diag_played_frames_;
-      if (REXCVAR_GET(audio_mute)) {
-        std::memset(data, 0, len);
+    float* buffer = nullptr;
+    {
+      std::unique_lock<std::mutex> guard(driver->frames_mutex_);
+      if (!driver->frames_queued_.empty()) {
+        buffer = driver->frames_queued_.front();
+        driver->frames_queued_.pop();
       } else {
-        switch (driver->sdl_device_channels_) {
-          case 2:
-            conversion::sequential_6_BE_to_interleaved_2_LE(data, buffer, channel_samples_);
-            break;
-          case 6:
-            conversion::sequential_6_BE_to_interleaved_6_LE(data, buffer, channel_samples_);
-            break;
-          default:
-            assert_unhandled_case(driver->sdl_device_channels_);
-            break;
-        }
+        ++driver->diag_underrun_frames_;
       }
-      if (!SDL_PutAudioStreamData(stream, data, len)) {
-        REXAPU_ERROR("SDL_PutAudioStreamData() failed: {}", SDL_GetError());
+      ++driver->diag_played_frames_;
+    }
+    // The popped buffer belongs to this callback until it is returned to the
+    // pool. Keep conversion, SDL calls and semaphore wakeups outside the
+    // queue lock so the submitting thread can fill the next available slot.
+    if (!buffer || REXCVAR_QUERY(bool, audio_mute)) {
+      std::memset(data, 0, len);
+    } else {
+      switch (driver->sdl_device_channels_) {
+        case 2:
+          conversion::sequential_6_BE_to_interleaved_2_LE(data, buffer, channel_samples_,
+                                                          driver->stereo_center_gain_);
+          break;
+        case 6:
+          conversion::sequential_6_BE_to_interleaved_6_LE(data, buffer, channel_samples_);
+          break;
+        default:
+          assert_unhandled_case(driver->sdl_device_channels_);
+          break;
+      }
+    }
+    bool submitted = SDL_PutAudioStreamData(stream, data, len);
+    if (buffer) {
+      {
+        std::unique_lock<std::mutex> guard(driver->frames_mutex_);
         driver->frames_unused_.push(buffer);
-        break;
       }
-      driver->frames_unused_.push(buffer);
-
+      // Return a consumed credit even if SDL rejects the write. Otherwise a
+      // device error permanently shrinks the queue and can stall the worker.
       auto ret = driver->semaphore_->Release(1, nullptr);
       assert_true(ret);
-      additional_amount -= len;
     }
+    if (!submitted) {
+      REXAPU_ERROR("SDL_PutAudioStreamData() failed: {}", SDL_GetError());
+      break;
+    }
+    additional_amount -= len;
   }
   SDL_stack_free(data);
 }

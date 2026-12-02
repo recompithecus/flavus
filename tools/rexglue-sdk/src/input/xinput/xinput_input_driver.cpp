@@ -73,12 +73,12 @@ X_STATUS XinputInputDriver::Setup() {
   }
 
   module_ = module;
-  XInputGetCapabilities_ = xigc;
-  XInputGetState_ = xigs;
-  XInputGetStateEx_ = xigsEx;
-  XInputGetKeystroke_ = xigk;
-  XInputSetState_ = xiss;
-  XInputEnable_ = xie;
+  XInputGetCapabilities_ = reinterpret_cast<void*>(xigc);
+  XInputGetState_ = reinterpret_cast<void*>(xigs);
+  XInputGetStateEx_ = reinterpret_cast<void*>(xigsEx);
+  XInputGetKeystroke_ = reinterpret_cast<void*>(xigk);
+  XInputSetState_ = reinterpret_cast<void*>(xiss);
+  XInputEnable_ = reinterpret_cast<void*>(xie);
 
   return X_STATUS_SUCCESS;
 }
@@ -101,6 +101,19 @@ static DWORD should_skip(uint32_t user_index) {
 
 static void set_skip(uint32_t user_index) {
   last_invalid_time[user_index] = rex::chrono::Clock::QueryHostUptimeMillis();
+}
+
+std::vector<InputDevice> XinputInputDriver::GetDevices() {
+  std::vector<InputDevice> devices;
+  for (uint32_t index = 0; index < 4; ++index) {
+    X_INPUT_CAPABILITIES caps{};
+    if (GetCapabilities(index, 0, &caps) == X_ERROR_SUCCESS) {
+      devices.push_back({"xinput:" + std::to_string(index),
+                         "Xbox controller " + std::to_string(index + 1),
+                         DeviceKind::kGamepad, PromptStyle::kXbox, index});
+    }
+  }
+  return devices;
 }
 
 X_RESULT XinputInputDriver::GetCapabilities(uint32_t user_index, uint32_t flags,

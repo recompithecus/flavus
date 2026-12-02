@@ -19,6 +19,7 @@
 #include <rex/graphics/vulkan/command_processor.h>
 #include <rex/graphics/vulkan/deferred_command_buffer.h>
 #include <rex/graphics/vulkan/shared_memory.h>
+#include <rex/perf/counter.h>
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/ui/vulkan/util.h>
@@ -26,6 +27,13 @@
 REXCVAR_DEFINE_BOOL(vulkan_sparse_shared_memory, true, "GPU/Vulkan",
                     "Use sparse shared memory on Vulkan")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+REXCVAR_DEFINE_BOOL(gpu_memory_mirror_on_demand, true, "GPU",
+                    "Create the GPU copy of guest memory only when something first needs it - "
+                    "with the native paths, normally never")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+REXCVAR_DECLARE(bool, shared_memory_census);
 
 namespace rex::graphics::vulkan {
 
@@ -44,6 +52,39 @@ VulkanSharedMemory::~VulkanSharedMemory() {
 bool VulkanSharedMemory::Initialize() {
   InitializeCommon();
 
+  // The first usage will likely be uploading.
+  last_usage_ = Usage::kTransferDestination;
+  last_written_range_ = std::make_pair<uint32_t, uint32_t>(0, 0);
+
+  upload_buffer_pool_ = std::make_unique<ui::vulkan::VulkanUploadBufferPool>(
+      command_processor_.GetVulkanDevice(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+      rex::align(ui::vulkan::VulkanUploadBufferPool::kDefaultPageSize, size_t(1)
+                                                                           << page_size_log2()));
+
+  if (REXCVAR_GET(gpu_memory_mirror_on_demand)) {
+    buffer_deferred_ = true;
+    return true;
+  }
+  return CreateBuffer();
+}
+
+bool VulkanSharedMemory::EnsureHostBuffer() {
+  if (!buffer_deferred_) {
+    return buffer_ != VK_NULL_HANDLE;
+  }
+  buffer_deferred_ = false;
+  if (!CreateBuffer()) {
+    return false;
+  }
+  REXGPU_INFO("Shared memory: created the GPU copy of guest memory, first needed by {}",
+              DescribeCodeAddress(__builtin_return_address(0)));
+  return true;
+}
+
+bool VulkanSharedMemory::CreateBuffer() {
+  command_processor_.native_gpu_diagnostics().RecordDependency(
+      NativeGpuDiagnostics::Dependency::kMemoryMirror, 0, "allocate the guest-memory mirror");
+  uint64_t resident_size = 0;
   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
@@ -109,7 +150,7 @@ bool VulkanSharedMemory::Initialize() {
     buffer_create_info.flags &= ~sparse_flags;
     if (dfn.vkCreateBuffer(device, &buffer_create_info, nullptr, &buffer_) != VK_SUCCESS) {
       REXGPU_ERROR("Shared memory: Failed to create the {} MB Vulkan buffer", kBufferSize >> 20);
-      Shutdown();
+      DestroyBuffer();
       return false;
     }
     VkMemoryRequirements buffer_memory_requirements;
@@ -120,7 +161,7 @@ bool VulkanSharedMemory::Initialize() {
       REXGPU_ERROR(
           "Shared memory: Failed to get a device-local Vulkan memory type for "
           "the buffer");
-      Shutdown();
+      DestroyBuffer();
       return false;
     }
     VkMemoryAllocateInfo buffer_memory_allocate_info;
@@ -147,30 +188,35 @@ bool VulkanSharedMemory::Initialize() {
           "Shared memory: Failed to allocate {} MB of memory for the Vulkan "
           "buffer",
           kBufferSize >> 20);
-      Shutdown();
+      DestroyBuffer();
       return false;
     }
     buffer_memory_.push_back(buffer_memory);
+    resident_size = buffer_memory_allocate_info.allocationSize;
     if (dfn.vkBindBufferMemory(device, buffer_, buffer_memory, 0) != VK_SUCCESS) {
       REXGPU_ERROR("Shared memory: Failed to bind memory to the Vulkan buffer");
-      Shutdown();
+      DestroyBuffer();
       return false;
     }
   }
 
   // UploadRanges copies with CopyPagesForUpload.
   streamed_page_shadows_supported_ = true;
-
-  // The first usage will likely be uploading.
-  last_usage_ = Usage::kTransferDestination;
-  last_written_range_ = std::make_pair<uint32_t, uint32_t>(0, 0);
-
-  upload_buffer_pool_ = std::make_unique<ui::vulkan::VulkanUploadBufferPool>(
-      vulkan_device, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-      rex::align(ui::vulkan::VulkanUploadBufferPool::kDefaultPageSize, size_t(1)
-                                                                           << page_size_log2()));
+  command_processor_.native_gpu_diagnostics().RecordAllocation(
+      NativeGpuDiagnostics::Allocation::kMemoryMirror, kBufferSize, resident_size);
 
   return true;
+}
+
+void VulkanSharedMemory::DestroyBuffer() {
+  const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device, buffer_);
+  for (VkDeviceMemory memory : buffer_memory_) {
+    dfn.vkFreeMemory(device, memory, nullptr);
+  }
+  buffer_memory_.clear();
 }
 
 void VulkanSharedMemory::Shutdown(bool from_destructor) {
@@ -203,7 +249,43 @@ void VulkanSharedMemory::EndSubmission() {
   upload_buffer_pool_->FlushWrites();
 }
 
-void VulkanSharedMemory::Use(Usage usage, std::pair<uint32_t, uint32_t> written_range) {
+bool VulkanSharedMemory::FlushGpuWrittenRange(uint32_t start, uint32_t length, bool writing) {
+  return !native_resolve_memory_flusher_ || native_resolve_memory_flusher_(start, length, writing);
+}
+
+void VulkanSharedMemory::Use(Usage usage, std::pair<uint32_t, uint32_t> written_range,
+                             std::pair<uint32_t, uint32_t> read_range) {
+  // The detail looks up a symbol name: only when anything records it.
+  if (command_processor_.native_gpu_diagnostics().enabled()) {
+    command_processor_.native_gpu_diagnostics().RecordDependency(
+        NativeGpuDiagnostics::Dependency::kMemoryMirror,
+        uint64_t(written_range.second) + read_range.second,
+        fmt::format("usage {} at {}", uint32_t(usage),
+                    DescribeCodeAddress(__builtin_return_address(0))));
+  }
+  if (!EnsureHostBuffer()) {
+    return;
+  }
+  if (REXCVAR_GET(shared_memory_census)) {
+    auto range = usage == Usage::kRead ? read_range : written_range;
+    CensusRecord(__builtin_return_address(0), 1 + uint32_t(usage),
+                 range.second ? range.second : kBufferSize);
+  }
+  auto access_range = usage == Usage::kRead ? read_range : written_range;
+  if (!access_range.second) {
+    access_range = {0, kBufferSize};
+  }
+  const void* census_trigger_previous = CensusTrigger();
+  if (REXCVAR_GET(shared_memory_census)) {
+    CensusTrigger() = __builtin_return_address(0);
+  }
+  bool flushed =
+      FlushGpuWrittenRange(access_range.first, access_range.second, usage != Usage::kRead);
+  CensusTrigger() = census_trigger_previous;
+  if (!flushed) {
+    REXGPU_ERROR("Shared memory: failed to make native GPU data visible to the mirror");
+    return;
+  }
   written_range.first = std::min(written_range.first, kBufferSize);
   written_range.second = std::min(written_range.second, kBufferSize - written_range.first);
   assert_true(usage != Usage::kRead || !written_range.second);
@@ -231,6 +313,10 @@ void VulkanSharedMemory::Use(Usage usage, std::pair<uint32_t, uint32_t> written_
         VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
   }
   last_written_range_ = written_range;
+}
+
+bool VulkanSharedMemory::DownloadNativeGpuIndices(uint32_t start, std::span<uint8_t> bytes) {
+  return command_processor_.DownloadNativeIndexRange(start, bytes);
 }
 
 bool VulkanSharedMemory::InitializeTraceSubmitDownloads() {
@@ -324,6 +410,8 @@ bool VulkanSharedMemory::AllocateSparseHostGpuMemoryRange(uint32_t offset_alloca
     return false;
   }
   buffer_memory_.push_back(memory);
+  command_processor_.native_gpu_diagnostics().RecordAllocation(
+      NativeGpuDiagnostics::Allocation::kMemoryMirror, 0, memory_allocate_info.allocationSize);
 
   VkSparseMemoryBind bind;
   bind.resourceOffset = offset_allocations << host_gpu_memory_sparse_granularity_log2();
@@ -369,15 +457,20 @@ bool VulkanSharedMemory::UploadRanges(
     while (upload_range_length) {
       VkBuffer upload_buffer;
       VkDeviceSize upload_buffer_offset, upload_buffer_size;
+      rex::perf::ScopedCounterTimer pool_timer(rex::perf::CounterId::kUploadPoolUs);
       uint8_t* upload_buffer_mapping = upload_buffer_pool_->RequestPartial(
           submission_current, upload_range_length << page_size_log2(),
           size_t(1) << page_size_log2(), upload_buffer, upload_buffer_offset, upload_buffer_size);
+      pool_timer.Stop();
       if (upload_buffer_mapping == nullptr) {
         REXGPU_ERROR("Shared memory: Failed to get a Vulkan upload buffer");
         successful = false;
         break;
       }
-      MakeRangeValid(upload_range_start << page_size_log2(), uint32_t(upload_buffer_size), false);
+      {
+        rex::perf::ScopedCounterTimer valid_timer(rex::perf::CounterId::kUploadValidUs);
+        MakeRangeValid(upload_range_start << page_size_log2(), uint32_t(upload_buffer_size), false);
+      }
       CopyPagesForUpload(upload_range_start, uint32_t(upload_buffer_size >> page_size_log2()),
                          upload_buffer_mapping);
       if (upload_buffer_previous != upload_buffer && !upload_regions_.empty()) {

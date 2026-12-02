@@ -11,6 +11,7 @@
  */
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdio>
@@ -18,16 +19,20 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <queue>
 #include <set>
+#include <string>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
+#include <rex/graphics/pipeline/shader/cache_key.h>
 #include <rex/hash.h>
 #include <rex/platform.h>
 #include <rex/thread.h>
@@ -86,6 +91,8 @@ class VulkanPipelineCache {
 
   bool EnsureShadersTranslated(VulkanShader::VulkanTranslation* vertex_shader,
                                VulkanShader::VulkanTranslation* pixel_shader);
+  VkPipeline GetVertexMemExportComputePipeline(VulkanShader& shader, VkPipelineLayout layout,
+                                               bool native_vertex_streams = false);
   // TODO(Triang3l): Return a deferred creation handle.
   bool ConfigurePipeline(
       VulkanShader::VulkanTranslation* vertex_shader, VulkanShader::VulkanTranslation* pixel_shader,
@@ -107,6 +114,18 @@ class VulkanPipelineCache {
   size_t aot_misses() const { return aot_misses_; }
   size_t pipelines_created() const { return pipelines_created_.load(std::memory_order_relaxed); }
   size_t pipeline_count() const { return pipelines_.size(); }
+
+  // Smooth tessellation level (1 to 3, 0 = off) for draws whose primitive
+  // processing returned triangle patches.
+  void SetSmoothTessellationLevel(uint32_t level) { smooth_tessellation_level_ = level; }
+  uint32_t smooth_tessellation_level() const { return smooth_tessellation_level_; }
+  // PN triangle control and evaluation shaders for a translated vertex shader
+  // (its interpolators and float constants) - false if it can't be smoothly
+  // tessellated, which the draw should then learn before configuring the
+  // pipeline. Level 0 means the current one.
+  bool GetSmoothTessellationShaders(const VulkanShader::VulkanTranslation& vertex_shader,
+                                    VkShaderModule& control_shader_out,
+                                    VkShaderModule& evaluation_shader_out, uint32_t level = 0);
 
  private:
   REXPACKEDSTRUCT(ShaderStoredHeader, {
@@ -206,12 +225,15 @@ class VulkanPipelineCache {
     xenos::StencilOp stencil_back_depth_fail_op : 3;     // 6
     xenos::CompareFunction stencil_back_compare_op : 3;  // 9
     uint32_t sample_rate_shading : 1;                    // 10
+    // Smooth tessellation level of a guest triangle list drawn as patches (PN
+    // triangles, the guest vertex shader staying the vertex shader), 0 if off.
+    uint32_t smooth_tessellation : 2;  // 12
 
     // Filled only for the attachments present in the render pass object.
     PipelineRenderTarget render_targets[xenos::kMaxColorRenderTargets];
 
     // Including all the padding, for a stable hash.
-    static constexpr uint32_t kVersion = 0x20260228;
+    static constexpr uint32_t kVersion = 0x20261010;
     PipelineDescription() {
       Reset();
     }
@@ -280,6 +302,8 @@ class VulkanPipelineCache {
     // Non-guest stages for tessellation.
     VkShaderModule tessellation_vertex_shader = VK_NULL_HANDLE;
     VkShaderModule tessellation_control_shader = VK_NULL_HANDLE;
+    // Only for smooth tessellation, where the guest shader is the vertex shader.
+    VkShaderModule tessellation_evaluation_shader = VK_NULL_HANDLE;
     uint32_t tessellation_patch_control_points = 0;
     VkShaderModule geometry_shader = VK_NULL_HANDLE;
     // VK_NULL_HANDLE when dynamic rendering is used.
@@ -346,7 +370,7 @@ class VulkanPipelineCache {
   bool SetUpTranslatedShader(VulkanShader::VulkanTranslation& translation);
   // The directory of the ahead-of-time shader set (aot_shader_path) made for
   // the current draw resolution scale and render target path, or empty.
-  std::filesystem::path FindAotShaderSet() const;
+  std::filesystem::path FindAotShaderSet(const std::filesystem::path& root = {}) const;
   // The base directory of ahead-of-time shader sets (aot_shader_path, or
   // native_shaders next to the executable), empty if there is none.
   std::filesystem::path GetAotShaderRoot() const;
@@ -355,9 +379,9 @@ class VulkanPipelineCache {
   // translated sets record it (translator_configuration.txt).
   std::string GetTranslatorConfiguration() const;
   // The set of modules exported from runtime translations (translated/ in the
-  // ahead-of-time shader root), used only if made with exactly this
-  // translator version and configuration, or empty.
-  std::filesystem::path FindTranslatedShaderSet() const;
+  // ahead-of-time shader root). Differences that don't affect a particular
+  // shader are checked again by TryLoadAotTranslation before serving it.
+  std::filesystem::path FindTranslatedShaderSet();
   // Serves a translation from the ahead-of-time shader set if it has it.
   bool TryLoadAotTranslation(VulkanShader::VulkanTranslation& translation, const char* stage);
   // With aot_export_path, writes a runtime translation to the ahead-of-time
@@ -428,12 +452,14 @@ class VulkanPipelineCache {
       texture_binding_layout_map_;
 
   // Ucode hash -> shader.
-  std::unordered_map<uint64_t, VulkanShader*, rex::IdentityHasher<uint64_t>> shaders_;
+  std::unordered_map<ShaderCacheKey, VulkanShader*, ShaderCacheKeyHasher> shaders_;
 
   // Geometry shaders for Xenos primitive types not supported by Vulkan.
   // Stores VK_NULL_HANDLE if failed to create.
   std::unordered_map<GeometryShaderKey, VkShaderModule, GeometryShaderKey::Hasher>
       geometry_shaders_;
+  std::map<std::pair<VulkanShader::VulkanTranslation*, VkPipelineLayout>, VkPipeline>
+      vertex_memexport_compute_pipelines_;
 
   // Fixed-function emulation shaders for tessellation.
   bool tessellation_indexed_vertex_shader_attempted_ = false;
@@ -443,6 +469,18 @@ class VulkanPipelineCache {
   std::unordered_map<TessellationControlShaderKey, VkShaderModule,
                      TessellationControlShaderKey::Hasher>
       tessellation_control_shaders_;
+
+  uint32_t smooth_tessellation_level_ = 0;
+  // Smooth tessellation shaders by their GLSL source, VK_NULL_HANDLE if failed,
+  // and the pair for each vertex shader translation and level.
+  std::mutex smooth_tessellation_shaders_mutex_;
+  std::unordered_map<std::string, VkShaderModule> smooth_tessellation_shaders_;
+  struct SmoothTessellationShaderPair {
+    VkShaderModule control = VK_NULL_HANDLE;
+    VkShaderModule evaluation = VK_NULL_HANDLE;
+  };
+  std::map<std::tuple<uint64_t, uint64_t, uint32_t>, SmoothTessellationShaderPair>
+      smooth_tessellation_translations_;
 
   // Empty depth-only pixel shader for writing to depth buffer using fragment
   // shader interlock when no Xenos pixel shader provided.
@@ -470,6 +508,8 @@ class VulkanPipelineCache {
   // (see FindAotShaderSet), empty if none; looked up on first use.
   std::filesystem::path aot_set_dir_;
   std::filesystem::path translated_set_dir_;
+  bool translated_set_vertex_writes_differ_ = false;
+  bool translated_set_memory_bindings_differ_ = false;
   bool aot_set_checked_ = false;
   // aot_export_path: translations may be exported from several threads (the
   // shader storage is translated by worker threads).
@@ -492,6 +532,10 @@ class VulkanPipelineCache {
 
   // Currently open shader storage path.
   std::filesystem::path shader_storage_cache_root_;
+  // Translations made for this device configuration, separate from the
+  // packaged native replacements and from opaque driver pipeline binaries.
+  std::filesystem::path device_aot_root_;
+  std::filesystem::path device_aot_set_dir_;
   uint32_t shader_storage_title_id_ = 0;
 
   // Shader storage output stream, for preload in the next emulator runs.
@@ -515,8 +559,16 @@ class VulkanPipelineCache {
   std::deque<PipelineStoredDescription> storage_write_pipeline_queue_;
   bool storage_write_flush_shaders_ = false;
   bool storage_write_flush_pipelines_ = false;
+  bool storage_write_save_driver_cache_ = false;
   bool storage_write_thread_shutdown_ = false;
   std::unique_ptr<rex::thread::Thread> storage_write_thread_;
+
+  // The driver's compiled pipelines are saved now and then, not only at a
+  // clean shutdown: phones usually end the game by killing its process.
+  void SaveDriverPipelineCache();
+  std::mutex driver_cache_save_mutex_;
+  size_t driver_cache_saved_pipelines_ = 0;
+  std::chrono::steady_clock::time_point driver_cache_saved_at_{};
 
   mutable std::mutex creation_request_lock_;
   std::condition_variable creation_request_cond_;

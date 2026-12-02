@@ -20,6 +20,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include <rex/assert.h>
 #include <rex/cvar.h>
@@ -148,6 +149,18 @@ class PrimitiveProcessor {
     // only valid for index_buffer_type kHostConverted, kHostBuiltinForAuto and
     // kHostBuiltinForDMA.
     size_t host_index_buffer_handle;
+    // Exact CPU copy of the host index stream, or the original guest stream
+    // for shader expansion, valid until the next Process call. Bounds scans
+    // must not read a write-combined GPU mapping.
+    const void* native_index_snapshot;
+    // Shader-loaded indices may use a compact native snapshot. If the backend
+    // cannot bind it for this draw, it must request the original guest range.
+    bool shader_index_buffer_deferred;
+    // The index shadow was frozen from retained GPU data, rather than stale CPU bytes.
+    bool native_index_from_gpu;
+    // A triangle list (strips converted) that can be drawn as three-point
+    // patches, as requested for smooth tessellation.
+    bool triangle_patches;
     bool IsTessellated() const {
       return Shader::IsHostVertexShaderTypeDomain(host_vertex_shader_type);
     }
@@ -168,13 +181,22 @@ class PrimitiveProcessor {
 
   // Submission must be open to call (may request the index buffer in the shared
   // memory).
-  bool Process(ProcessingResult& result_out);
+  // native_dma_indices snapshots CPU or retained GPU index streams into a host
+  // buffer for this draw, without uploading them to the guest memory mirror.
+  // triangle_patches asks for a triangle list that can be drawn as patches:
+  // indexed triangle lists stay as they are, indexed strips are converted.
+  // native_shader_indices defers expanded DMA streams to the backend, which
+  // must bind the frozen snapshot or request the original shared-memory range.
+  bool Process(ProcessingResult& result_out, bool native_dma_indices = false,
+               bool triangle_patches = false, bool native_shader_indices = false);
 
   // Invalidates the cache within the range.
   std::pair<uint32_t, uint32_t> MemoryInvalidationCallback(uint32_t physical_address_start,
                                                            uint32_t length, bool exact_range);
 
  protected:
+  SharedMemory& shared_memory() const { return shared_memory_; }
+
   // For host-side index buffer creation, the biggest possibly needed contiguous
   // allocation, in indices.
   // - No conversion: up to 0xFFFF vertices (as the vertex count in
@@ -301,7 +323,20 @@ class PrimitiveProcessor {
       xenos::IndexFormat format, uint32_t index_count, bool coalign_for_simd,
       uint32_t coalignment_original_address, size_t& backend_handle_out) = 0;
 
+  // A backend may retain an immutable native DMA buffer after comparing its
+  // CPU shadow with the current source bytes. The shadow and buffer must stay
+  // alive through the current frame. False keeps the ordinary fresh snapshot.
+  virtual bool TryRetainedNativeIndexBuffer(uint32_t, uint32_t, const void*, size_t&,
+                                            const void*&) {
+    return false;
+  }
+
  private:
+  // Refilled for every native DMA draw, never reused by guest address.
+  std::vector<uint8_t> native_index_snapshot_;
+  std::vector<uint8_t> native_gpu_index_snapshot_;
+  std::shared_ptr<std::vector<uint8_t>> native_converted_index_snapshot_;
+
 #if XE_GPU_PRIMITIVE_PROCESSOR_SIMD_SIZE
 #if REX_ARCH_AMD64
   // SSSE3 or AVX.
@@ -515,6 +550,38 @@ class PrimitiveProcessor {
     }
   }
 
+  // Triangle strips as triangle lists, every other triangle with its last two
+  // vertices swapped to keep the winding and the first (provoking) vertex, as
+  // the host draws strips: (v0, v1, v2), (v1, v3, v2), (v2, v3, v4), ...
+  // Degenerate triangles of joined strips stay, for the host to drop.
+  static constexpr uint32_t GetTriangleStripListIndexCount(uint32_t strip_index_count) {
+    return strip_index_count > 2 ? (strip_index_count - 2) * 3 : 0;
+  }
+  template <typename Index, typename IndexTransform>
+  static void TriangleStripToList(Index* dest, const Index* source, uint32_t source_index_count,
+                                  const IndexTransform& index_transform) {
+    if (source_index_count <= 2) {
+      // To match GetTriangleStripListIndexCount.
+      return;
+    }
+    Index index_previous_previous = index_transform(source[0]);
+    Index index_previous = index_transform(source[1]);
+    for (uint32_t i = 2; i < source_index_count; ++i) {
+      Index index_current = index_transform(source[i]);
+      if (i & 1) {
+        *(dest++) = index_previous_previous;
+        *(dest++) = index_current;
+        *(dest++) = index_previous;
+      } else {
+        *(dest++) = index_previous_previous;
+        *(dest++) = index_previous;
+        *(dest++) = index_current;
+      }
+      index_previous_previous = index_previous;
+      index_previous = index_current;
+    }
+  }
+
   static constexpr uint32_t GetLineLoopStripIndexCount(uint32_t loop_index_count) {
     // Even if 2 vertices are supplied, two lines are still drawn between them.
     // https://www.khronos.org/opengl/wiki/Primitive
@@ -602,6 +669,14 @@ class PrimitiveProcessor {
              ++range_it) {
           TriangleFanToList(dest_write_ptr, source + range_it->guest_offset,
                             range_it->guest_index_count, index_transform);
+          dest_write_ptr += range_it->host_index_count;
+        }
+        break;
+      case xenos::PrimitiveType::kTriangleStrip:
+        for (PrimitiveRangeIterator range_it = ranges_beginning; range_it != ranges_end;
+             ++range_it) {
+          TriangleStripToList(dest_write_ptr, source + range_it->guest_offset,
+                              range_it->guest_index_count, index_transform);
           dest_write_ptr += range_it->host_index_count;
         }
         break;
@@ -709,6 +784,8 @@ class PrimitiveProcessor {
     xenos::Endian host_shader_index_endian;
     bool host_primitive_reset_enabled;
     size_t host_index_buffer_handle;
+    std::shared_ptr<std::vector<uint8_t>> native_index_shadow;
+    uint32_t native_index_shadow_offset = 0;
   };
 
   struct CacheEntry {

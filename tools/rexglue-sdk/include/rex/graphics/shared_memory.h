@@ -12,8 +12,11 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
+#include <span>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -86,10 +89,30 @@ class SharedMemory {
   bool RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, size_t count,
                      bool allow_streamed = false);
   bool RequestRange(uint32_t start, uint32_t length, bool allow_streamed = false);
+  // Detect changes to a native upload without declaring the mirror valid.
+  bool WatchCpuMemoryRange(uint32_t start, uint32_t length);
+  // Force CPU-owned texture inputs to be captured again by a new trace.
+  void InvalidateCpuMemoryRangeForTrace(uint32_t start, uint32_t length);
 
   // Call once per guest frame, on the command processor thread, to update
   // which pages count as streamed (see RequestRanges).
   void OnGuestFrameEnd();
+
+  // Diagnostics (shared_memory_census): records a use of the mirror by the
+  // code at the return address caller, with a kind (1 + the backend's usage,
+  // or one of the kinds below for the scaled resolve buffer and copies of
+  // native resolve results into either).
+  static constexpr uint32_t kCensusKindScaledRead = 16;
+  static constexpr uint32_t kCensusKindScaledWrite = 17;
+  static constexpr uint32_t kCensusKindWriteBack = 18;
+  static constexpr uint32_t kCensusKindScaledWriteBack = 19;
+  static bool CensusEnabled();
+  static void CensusRecord(const void* caller, uint32_t kind, uint64_t bytes);
+  // The code a copy of native resolve results into a mirror is attributed to
+  // (set around the call that makes the copy happen).
+  static const void*& CensusTrigger();
+  // Diagnostics: the function at a code address, with the offset into it.
+  static std::string DescribeCodeAddress(const void* address);
 
   // For the trace player, which reports the memory it writes with exact
   // invalidations (no write faults): counts the writes as write faults, so
@@ -111,6 +134,24 @@ class SharedMemory {
   // the pages they touch, the CPU data is properly loaded to the unmodified
   // regions in those pages.
   void RangeWrittenByGpu(uint32_t start, uint32_t length);
+  // A CPU snapshot cannot replace GPU-generated data that has not been read
+  // back. Checks whole pages, so a neighboring GPU write also keeps the range
+  // on the shared-memory path.
+  bool IsRangeGpuWritten(uint32_t start, uint32_t length);
+  // Read page ownership once under the common lock. The start must be page
+  // aligned; each output byte describes one whole host page. Invalid ranges
+  // return false without changing the destination.
+  bool GetGpuWrittenPages(uint32_t start, std::span<uint8_t> pages);
+  // Retain an owner if any still-valid page is GPU-written. Unknown ranges
+  // conservatively retain it; they must never discard authoritative GPU data.
+  bool IsAnyGpuWrittenPage(uint32_t start, std::span<const uint8_t> valid_pages);
+  // Freeze retained GPU index bytes for CPU topology conversion and bounds.
+  // No physical-memory publication or compatibility mirror is involved.
+  // Exact and contained reads reuse current bytes until a CPU or GPU write
+  // invalidates them. Hot versions stay cached ahead of unused older entries.
+  std::shared_ptr<const std::vector<uint8_t>> SnapshotNativeGpuIndices(
+      uint32_t start, uint32_t length, bool& newly_downloaded);
+  uint64_t native_index_download_count() const { return native_index_download_count_; }
   // Whether the host GPU buffer has memory behind a guest physical address
   // (always with a non-sparse buffer).
   uint32_t host_gpu_memory_sparse_granularity_log2_public() const {
@@ -125,6 +166,21 @@ class SharedMemory {
   }
 
  protected:
+  virtual bool DownloadNativeGpuIndices(uint32_t /*start*/, std::span<uint8_t> /*bytes*/) {
+    return false;
+  }
+  // Creates the host GPU buffer if the implementation creates it only when
+  // first needed. Called before anything uses the mirror.
+  virtual bool EnsureHostBuffer() { return true; }
+  // Native owners materializing data need resident mirror pages before the
+  // ordinary request can finish its validity check.
+  bool EnsureHostGpuMemoryAllocated(uint32_t start, uint32_t length);
+  // Native GPU resources may hold newer bytes than the compatibility mirror.
+  // Called before requesting or overwriting a mirror range.
+  virtual bool FlushGpuWrittenRange(uint32_t /*start*/, uint32_t /*length*/,
+                                    bool /*writing*/ = false) {
+    return true;
+  }
   SharedMemory(memory::Memory& memory);
   // Call in implementation-specific initialization.
   void InitializeCommon();
@@ -168,6 +224,7 @@ class SharedMemory {
   // overall bounds of pages to be uploaded.
   virtual bool UploadRanges(
       const std::vector<std::pair<uint32_t, uint32_t>>& upload_page_ranges) = 0;
+  static void CensusLog();
   // For UploadRanges, after MakeRangeValid: copies guest pages to the upload
   // buffer, remembering what streamed pages were uploaded with (see
   // streamed_page_shadows_).
@@ -190,14 +247,21 @@ class SharedMemory {
   void ReleaseTraceDownloadRanges();
 
  private:
+  struct NativeIndexSnapshot {
+    uint32_t start = 0;
+    std::shared_ptr<std::vector<uint8_t>> bytes;
+    WatchHandle watch = nullptr;
+    bool valid = false;
+  };
+  std::deque<std::unique_ptr<NativeIndexSnapshot>> native_index_snapshots_;
+  size_t native_index_snapshot_bytes_ = 0;
+  uint64_t native_index_download_count_ = 0;
   memory::Memory& memory_;
 
   // Log2 of invalidation granularity (the system page size, but the dependency
   // on it is not hard - the access callback takes a range as an argument, and
   // touched pages of the buffer of this size will be invalidated).
   uint32_t page_size_log2_;
-
-  bool EnsureHostGpuMemoryAllocated(uint32_t start, uint32_t length);
 
   // Shared tail of RequestRanges, taking ranges that are already bounds-checked,
   // merged and backed by host GPU memory. Lets a single-range request skip
@@ -231,8 +295,9 @@ class SharedMemory {
 
   // Valid-page flags. Every mutation happens under global_critical_region;
   // the all-valid fast path in RequestRanges reads them without the lock,
-  // which is why the storage is a stable allocation whose address never
-  // changes for the lifetime of the buffer.
+  // so all accesses to published words use atomic_ref. The allocation stays
+  // stable for the buffer's lifetime; a stable pointer alone would not make
+  // concurrent plain integer reads and writes safe.
   //
   // This used to be double-buffered with an active/staging pointer swap at
   // frame end so the frame-end refresh could run lock-free. That was unsound:

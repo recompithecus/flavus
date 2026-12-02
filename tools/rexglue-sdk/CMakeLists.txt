@@ -28,6 +28,11 @@ option(REXGLUE_ENABLE_PERF_COUNTERS        "Enable lightweight perf counter regi
 # alias mechanism (used by simpsons/generated/default's DEFINE_REX_FUNC)
 # survives ThinLTO correctly in an isolated repro before adding this.
 option(REXGLUE_ENABLE_LTO "Enable ThinLTO (needs lld)" OFF)
+# The default (small) x86-64 code model covers 2 GB of code and data, far more
+# than recompiled executables need (The Simpsons Game is under 60 MB). The
+# large model turns every call into an indirect call through a 64-bit GOT
+# offset, which recompiled code pays on every guest call.
+option(REXGLUE_LARGE_CODE_MODEL "Compile x86-64 code with -mcmodel=large" OFF)
 # Propagate profiling defines globally (compiled out in Release)
 if(REXGLUE_ENABLE_TRACY)
     add_compile_definitions($<$<NOT:$<CONFIG:Release>>:REXGLUE_ENABLE_PROFILING>)
@@ -43,15 +48,17 @@ endif()
 # FMVs and matches console colors; D3D12's host render target path does
 # not), with D3D12 kept as the runtime fallback and the gpu="d3d12" choice.
 if(WIN32)
+    option(REXGLUE_USE_D3D11 "Build the development Direct3D 11 backend" OFF)
     option(REXGLUE_USE_D3D12  "Enable D3D12 graphics backend" ON)
     option(REXGLUE_USE_VULKAN "Enable Vulkan graphics backend" ON)
 else()
+    set(REXGLUE_USE_D3D11 OFF)
     set(REXGLUE_USE_D3D12 OFF)
     option(REXGLUE_USE_VULKAN "Enable Vulkan graphics backend" ON)
 endif()
 
-if(NOT REXGLUE_USE_D3D12 AND NOT REXGLUE_USE_VULKAN)
-    message(FATAL_ERROR "At least one graphics backend must be enabled (REXGLUE_USE_D3D12 or REXGLUE_USE_VULKAN)")
+if(NOT REXGLUE_USE_D3D11 AND NOT REXGLUE_USE_D3D12 AND NOT REXGLUE_USE_VULKAN)
+    message(FATAL_ERROR "At least one graphics backend must be enabled (REXGLUE_USE_D3D11, REXGLUE_USE_D3D12 or REXGLUE_USE_VULKAN)")
 endif()
 
 if (REXGLUE_ENABLE_FIDELITYFX AND
@@ -102,8 +109,9 @@ set(CMAKE_RELWITHDEBINFO_POSTFIX rd)
 if(NOT WIN32)
     # Use appropriate code model based on architecture
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
-        # Large code model on x86_64 for linking with very large recompiled executables (35MB+)
-        add_compile_options(-mcmodel=large)
+        if(REXGLUE_LARGE_CODE_MODEL)
+            add_compile_options(-mcmodel=large)
+        endif()
         # Baseline SIMD level for the whole SDK: rexcore's byte-swap helpers use
         # _mm_shuffle_epi8 (SSSE3) unconditionally, and rexglue_helpers.cmake
         # already assumes -msse4.1 for app/module targets -- make it global so
@@ -115,6 +123,14 @@ if(NOT WIN32)
     endif()
     # Position-independent code for all targets
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+    # The runtime is a shared library loaded with the program, not by dlopen,
+    # so its thread-local variables can live in the static TLS block: one
+    # %fs-relative access each instead of a __tls_get_addr call (the game's
+    # KeTlsGetValue and the audio mixer's budget checks run thousands of times
+    # a frame). Android loads the game's libraries with dlopen.
+    if(NOT ANDROID AND NOT APPLE)
+        add_compile_options(-ftls-model=initial-exec)
+    endif()
 endif()
 
 # Global compile options
@@ -133,16 +149,27 @@ add_compile_options(
 )
 
 if(REXGLUE_ENABLE_LTO)
-    if(WIN32)
-        message(WARNING "REXGLUE_ENABLE_LTO: not wired up for Windows/MSVC yet, ignoring")
-    else()
+    if(NOT WIN32)
         add_compile_options(-flto=thin)
         add_link_options(-flto=thin -fuse-ld=lld)
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND
+           CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "GNU")
+        # On Windows, clang's GNU-style driver already links with lld-link,
+        # and CMake archives with llvm-ar, which indexes bitcode members.
+        add_compile_options(-flto=thin)
+        add_link_options(-flto=thin)
+    else()
+        message(WARNING "REXGLUE_ENABLE_LTO: needs clang's GNU-style driver on Windows, ignoring")
     endif()
 endif()
 
 # Platform detection (supports AMD64 and ARM64)
-if(WIN32)
+if(ANDROID)
+    if(NOT CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
+        message(FATAL_ERROR "The Android runtime currently requires arm64-v8a")
+    endif()
+    set(REX_PLATFORM "android-arm64")
+elseif(WIN32)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
         set(REX_PLATFORM "win-amd64")
     elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|ARM64")
@@ -199,10 +226,13 @@ configure_file(
     @ONLY
 )
 
-# Output directories (multi-config appends /<Config>/ automatically)
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${REXGLUE_ROOT}/out/${REX_PLATFORM}")
-set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${REXGLUE_ROOT}/out/${REX_PLATFORM}")
-set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${REXGLUE_ROOT}/out/${REX_PLATFORM}")
+# Output directories (multi-config appends /<Config>/ automatically). A build
+# directory can keep its libraries apart from other builds of the same tree.
+set(REXGLUE_OUTPUT_DIR "${REXGLUE_ROOT}/out/${REX_PLATFORM}" CACHE PATH
+    "Directory for the SDK's libraries")
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${REXGLUE_OUTPUT_DIR}")
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${REXGLUE_OUTPUT_DIR}")
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${REXGLUE_OUTPUT_DIR}")
 
 # Sanitizer support for debugging memory corruption and undefined behavior
 if(REXGLUE_ENABLE_SANITIZERS)
@@ -236,8 +266,10 @@ add_subdirectory(src/audio)
 add_subdirectory(src/graphics)
 add_subdirectory(src/system)
 add_subdirectory(src/kernel)
-add_subdirectory(src/codegen)
-add_subdirectory(src/rexglue)
+if(NOT ANDROID)
+    add_subdirectory(src/codegen)
+    add_subdirectory(src/rexglue)
+endif()
 
 # Add tests subdirectory if tests are enabled
 if(REXGLUE_BUILD_TESTS)
@@ -254,7 +286,7 @@ message(STATUS "  Compiler: ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSIO
 message(STATUS "  Configurations: ${CMAKE_CONFIGURATION_TYPES}")
 message(STATUS "  Output Dir: ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
 message(STATUS "  C++ Standard: C++${CMAKE_CXX_STANDARD}")
-message(STATUS "  Graphics: D3D12=${REXGLUE_USE_D3D12} Vulkan=${REXGLUE_USE_VULKAN}")
+message(STATUS "  Graphics: D3D11=${REXGLUE_USE_D3D11} D3D12=${REXGLUE_USE_D3D12} Vulkan=${REXGLUE_USE_VULKAN}")
 message(STATUS "  FidelityFX: ${REXGLUE_ENABLE_FIDELITYFX}")
 message(STATUS "  Tracy: ${REXGLUE_ENABLE_TRACY}")
 message(STATUS "  Perf Counters: ${REXGLUE_ENABLE_PERF_COUNTERS}")

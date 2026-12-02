@@ -13,14 +13,21 @@
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
 #include <algorithm>
+#include <cstdlib>
+#include <ctime>
 #include <string>
 
 #include <rex/cvar.h>
 #include <rex/graphics/flags.h>
 #include <rex/graphics/graphics_system.h>
+#include <rex/graphics/native_gpu_calls.h>
+#include <rex/graphics/native_gpu_presentation.h>
 #include <rex/graphics/pipeline/texture/info.h>
 #include <rex/graphics/video_mode_util.h>
 #include <rex/graphics/xenos.h>
+#include <rex/perf/counter.h>
+#include <rex/perf/event_trace.h>
+#include <rex/platform.h>
 #include <rex/perf/frame_index.h>
 #include <rex/kernel/xboxkrnl/private.h>
 #include <rex/kernel/xboxkrnl/rtl.h>
@@ -33,6 +40,10 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/xtypes.h>
 #include <rex/ui/flags.h>
+
+#if REX_PLATFORM_LINUX
+#include <unistd.h>
+#endif
 
 namespace {
 // Display gamma type: 0 - linear, 1 - sRGB (CRT), 2 - BT.709 (HDTV), 3 - power
@@ -438,6 +449,37 @@ void VdSwap_entry(mapped_void buffer_ptr,      // ptr into primary ringbuffer
   // against this, and it must be stamped before any work below so a draw
   // recorded after this point belongs to the next frame.
   rex::perf::AdvanceGuestFrameIndex();
+  rex::perf::MarkSwapThread();
+  rex::perf::TraceEvent("vdswap");
+
+#if REX_PLATFORM_LINUX
+  // CPU time and wall time of the game's swapping thread since its previous
+  // swap.
+  {
+    static int64_t last_cpu_us = -1;
+    static int64_t last_wall_us = -1;
+    timespec now_cpu, now_wall;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now_cpu) == 0 &&
+        clock_gettime(CLOCK_MONOTONIC, &now_wall) == 0) {
+      int64_t cpu_us = int64_t(now_cpu.tv_sec) * 1000000 + now_cpu.tv_nsec / 1000;
+      int64_t wall_us = int64_t(now_wall.tv_sec) * 1000000 + now_wall.tv_nsec / 1000;
+      if (last_cpu_us >= 0) {
+        PERF_counter_add(kGuestSwapCpuUs, cpu_us - last_cpu_us);
+        PERF_counter_add(kGuestSwapIntervalUs, wall_us - last_wall_us);
+        // Debugging: REX_LONG_FRAME_LOG=<ms> logs the CLOCK_MONOTONIC span
+        // of every frame the swapping thread spent more CPU time on, to
+        // match against samples of a profiler such as perf.
+        static const char* long_frame_log = std::getenv("REX_LONG_FRAME_LOG");
+        if (long_frame_log && cpu_us - last_cpu_us > int64_t(std::atof(long_frame_log) * 1000.0)) {
+          REXKRNL_WARN("[long-guest-frame] tid {} start {} end {} cpu {} us", gettid(),
+                       last_wall_us, wall_us, cpu_us - last_cpu_us);
+        }
+      }
+      last_cpu_us = cpu_us;
+      last_wall_us = wall_us;
+    }
+  }
+#endif
 
   // All of these parameters are REQUIRED.
   assert(buffer_ptr);
@@ -488,30 +530,18 @@ void VdSwap_entry(mapped_void buffer_ptr,      // ptr into primary ringbuffer
   // use this method.
   buffer_ptr.Zero(64 * 4);
 
-  uint32_t offset = 0;
+  namespace native_present = rex::graphics::native_gpu_presentation;
+  const bool native =
+      (rex::graphics::native_gpu_calls::Capabilities() & native_present::kCapability) &&
+      REXCVAR_QUERY(bool, native_gpu_calls) &&
+      native_present::DimensionsIndependent(buffer_ptr.host_address(), width.host_address(),
+                                             height.host_address());
   auto dwords = buffer_ptr.as_array<uint32_t>();
-
-  // Write in the GPU texture fetch.
-  dwords[offset++] =
-      xenos::MakePacketType0(rex::graphics::XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0, 6);
-  dwords[offset++] = gpu_fetch.dword_0;
-  dwords[offset++] = gpu_fetch.dword_1;
-  dwords[offset++] = gpu_fetch.dword_2;
-  dwords[offset++] = gpu_fetch.dword_3;
-  dwords[offset++] = gpu_fetch.dword_4;
-  dwords[offset++] = gpu_fetch.dword_5;
-
-  dwords[offset++] = xenos::MakePacketType3(xenos::PM4_XE_SWAP, 4);
-  dwords[offset++] = rex::graphics::xenos::kSwapSignature;
-  dwords[offset++] = frontbuffer_physical_address;
-
-  dwords[offset++] = *width;
-  dwords[offset++] = *height;
-
-  // Fill the rest of the buffer with NOP packets.
-  for (uint32_t i = offset; i < 64; i++) {
-    dwords[i] = xenos::MakePacketType2();
-  }
+  const std::array<uint32_t, 6> fetch = {gpu_fetch.dword_0, gpu_fetch.dword_1, gpu_fetch.dword_2,
+                                        gpu_fetch.dword_3, gpu_fetch.dword_4, gpu_fetch.dword_5};
+  native_present::WriteBuffer(dwords, fetch, frontbuffer_physical_address,
+                              [&] { return uint32_t(*width); }, [&] { return uint32_t(*height); },
+                              uint32_t(xenos::kSwapSignature), native);
 }
 
 void RegisterVideoExports(rex::runtime::ExportResolver* export_resolver,
