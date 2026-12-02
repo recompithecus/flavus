@@ -185,12 +185,18 @@ class RenderTargetCache {
   bool IsOriginalResolutionRenderTarget(uint32_t base_tiles, uint32_t pitch_tiles_at_32bpp,
                                         bool is_depth) const;
 
+  // All attachments used by the last Update share their rasterization scale.
+  bool IsLastUpdateOriginalResolution() const;
+
   // Virtual (both the common code and the implementation may do something
   // here), don't call from destructors (does work not needed for shutdown
   // also).
   virtual void ClearCache();
 
   virtual void BeginFrame();
+  void SetSharedMemory(SharedMemory* shared_memory) {
+    draw_extent_estimator_.SetSharedMemory(shared_memory);
+  }
 
   virtual bool Update(bool is_rasterization_done, reg::RB_DEPTHCONTROL normalized_depth_control,
                       uint32_t normalized_color_mask, const Shader& vertex_shader);
@@ -209,9 +215,9 @@ class RenderTargetCache {
                     TraceWriter* trace_writer, uint32_t draw_resolution_scale_x,
                     uint32_t draw_resolution_scale_y)
       : register_file_(register_file),
-        draw_extent_estimator_(register_file, memory, trace_writer),
         draw_resolution_scale_x_(draw_resolution_scale_x),
-        draw_resolution_scale_y_(draw_resolution_scale_y) {
+        draw_resolution_scale_y_(draw_resolution_scale_y),
+        draw_extent_estimator_(register_file, memory, trace_writer) {
     assert_not_zero(draw_resolution_scale_x);
     assert_not_zero(draw_resolution_scale_y);
   }
@@ -522,6 +528,14 @@ class RenderTargetCache {
   // sizing host render targets by use can make sure they cover the rows.
   virtual void EnsureRenderTargetTileRows([[maybe_unused]] RenderTargetKey key,
                                           [[maybe_unused]] uint32_t tile_rows) {}
+
+  // Native resolves may materialize an alias in the requested surface format
+  // before reading it, using the same ownership transfers as a draw.
+  RenderTarget* GetOrCreateRenderTarget(RenderTargetKey key);
+  // Updates ownership and appends the transfers needed for the change.
+  void ChangeOwnership(RenderTargetKey dest, uint32_t start_tiles_base_relative,
+                       uint32_t length_tiles, std::vector<Transfer>* transfers_append_out,
+                       const Transfer::Rectangle* resolve_clear_cutout = nullptr);
   // The render target with the key if it has been created, nullptr otherwise.
   RenderTarget* FindRenderTarget(RenderTargetKey key) const;
 
@@ -571,6 +585,20 @@ class RenderTargetCache {
   void GetResolveCopyRectanglesToDump(uint32_t base, uint32_t row_length, uint32_t rows,
                                       uint32_t pitch,
                                       std::vector<ResolveCopyDumpRectangle>& rectangles_out) const;
+  struct NativeResolveOwnershipPlan {
+    RenderTargetKey destination;
+    uint32_t start = 0, length = 0;
+    std::vector<std::pair<uint32_t, uint32_t>> tile_ranges;
+    std::vector<Transfer> transfers;
+  };
+  // Preview every owner before changing any. Backends validate their native
+  // transfer pipelines, then publish the same ownership change and execute it.
+  bool PlanNativeResolveOwnership(const draw_util::ResolveInfo& resolve, uint32_t base,
+                                  uint32_t row_length, uint32_t rows, uint32_t pitch,
+                                  NativeResolveOwnershipPlan& plan,
+                                  bool allow_mixed_resolution = false) const;
+  RenderTarget* FindNativeResolveSource(uint32_t base, uint32_t row_length, uint32_t rows,
+                                        uint32_t pitch) const;
   void GetResolveCopyDispatchesToDump(uint32_t base, uint32_t row_length, uint32_t rows,
                                       uint32_t pitch,
                                       std::vector<ResolveCopyDumpRectangle>& rectangles_out,
@@ -606,6 +634,11 @@ class RenderTargetCache {
   // To be called by the implementation when interlocked writes to all of the
   // EDRAM memory are committed with a memory barrier.
   void PixelShaderInterlockFullEdramBarrierPlaced();
+
+  // Runs vertex shaders on the CPU (stateful, so also from const queries).
+  DrawExtentEstimator& draw_extent_estimator() const {
+    return const_cast<DrawExtentEstimator&>(draw_extent_estimator_);
+  }
 
  private:
   const RegisterFile& register_file_;
@@ -691,8 +724,6 @@ class RenderTargetCache {
     return xenos::GetStorageColorFormat(format);
   }
 
-  RenderTarget* GetOrCreateRenderTarget(RenderTargetKey key);
-
   // Checks if changing ownership of the range to the specified render target
   // would require transferring data - primarily for barrier placement on the
   // pixel shader interlock path (where transfers do not involve copying, but
@@ -702,12 +733,6 @@ class RenderTargetCache {
   bool WouldOwnershipChangeRequireTransfers(RenderTargetKey dest,
                                             uint32_t start_tiles_base_relative,
                                             uint32_t length_tiles) const;
-  // Updates ownership_ranges_, adds the transfers needed for the ownership
-  // change to transfers_append_out if it's not null.
-  void ChangeOwnership(RenderTargetKey dest, uint32_t start_tiles_base_relative,
-                       uint32_t length_tiles, std::vector<Transfer>* transfers_append_out,
-                       const Transfer::Rectangle* resolve_clear_cutout = nullptr);
-
   // If failed to create, may contain nullptr to prevent attempting to create a
   // render target twice.
   std::unordered_map<RenderTargetKey, RenderTarget*, RenderTargetKey::Hasher> render_targets_;

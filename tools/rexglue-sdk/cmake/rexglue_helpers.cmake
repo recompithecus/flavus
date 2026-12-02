@@ -14,15 +14,22 @@
 # runtime DLL staging is the host's job (see rexglue_configure_target).
 #==========================================================
 function(rexglue_apply_target_settings target_name)
-    if(UNIX AND NOT APPLE)
+    if(UNIX AND NOT APPLE AND NOT ANDROID)
         find_package(PkgConfig REQUIRED)
         pkg_check_modules(GTK3 REQUIRED gtk+-3.0)
         target_include_directories(${target_name} PRIVATE ${GTK3_INCLUDE_DIRS})
         target_link_libraries(${target_name} PRIVATE ${GTK3_LIBRARIES})
-        # Large executable support
+        # Opt-in large code model (REXGLUE_LARGE_CODE_MODEL in the SDK's
+        # CMakeLists.txt); the default small model fits far larger executables
+        # than recompiled games produce.
         if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
-            target_link_options(${target_name} PRIVATE -Wl,--no-relax)
-            target_compile_options(${target_name} PRIVATE -mcmodel=large)
+            if(REXGLUE_LARGE_CODE_MODEL)
+                target_link_options(${target_name} PRIVATE -Wl,--no-relax)
+                target_compile_options(${target_name} PRIVATE -mcmodel=large)
+            endif()
+            # Code 2 MB aligned in the file as in memory, so Linux can map it
+            # with huge pages (see MapCodeWithHugePages).
+            target_link_options(${target_name} PRIVATE -Wl,-z,max-page-size=0x200000)
         elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|ARM64")
             target_compile_options(${target_name} PRIVATE -march=armv8-a)
         endif()
@@ -44,6 +51,11 @@ function(rexglue_apply_target_settings target_name)
     if(REXGLUE_ENABLE_LTO AND NOT WIN32)
         target_compile_options(${target_name} PRIVATE -flto=thin)
         target_link_options(${target_name} PRIVATE -flto=thin -fuse-ld=lld)
+    elseif(REXGLUE_ENABLE_LTO AND CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND
+           CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "GNU")
+        # Windows: clang's GNU-style driver links with lld-link already.
+        target_compile_options(${target_name} PRIVATE -flto=thin)
+        target_link_options(${target_name} PRIVATE -flto=thin)
     endif()
 endfunction()
 
@@ -60,7 +72,11 @@ endfunction()
 #     so this single copy handles them transitively.
 #==========================================================
 function(rexglue_configure_target target_name)
-    if(WIN32)
+    if(ANDROID)
+        target_sources(${target_name} PRIVATE
+            ${REXGLUE_SHARE_DIR}/windowed_app_main_android.cpp)
+        target_link_libraries(${target_name} PRIVATE SDL3::SDL3 android log)
+    elseif(WIN32)
         target_sources(${target_name} PRIVATE
             ${REXGLUE_SHARE_DIR}/windowed_app_main_win.cpp)
     else()

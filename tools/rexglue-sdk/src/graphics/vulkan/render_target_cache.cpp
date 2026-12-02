@@ -12,7 +12,12 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <map>
+#include <mutex>
+#include <unordered_set>
 #include <optional>
 #include <array>
 #include <cstddef>
@@ -33,12 +38,18 @@
 #include <rex/graphics/pipeline/texture/cache.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/util/draw.h>
+#include <rex/graphics/util/gpu_page_mask.h>
+#include <rex/graphics/util/native_color_resolve.h>
+#include <rex/graphics/util/native_resolve_image_copy.h>
+#include <rex/graphics/util/native_resolve_source.h>
+#include <rex/graphics/util/native_surface_copy.h>
 #include <rex/graphics/vulkan/command_processor.h>
 #include <rex/graphics/vulkan/deferred_command_buffer.h>
 #include <rex/graphics/vulkan/render_target_cache.h>
 #include <rex/graphics/xenos.h>
 #include <rex/logging.h>
 #include <rex/math.h>
+#include <rex/memory/utils.h>
 #include <rex/ui/graphics_util.h>
 #include <rex/ui/vulkan/util.h>
 
@@ -56,6 +67,10 @@ REXCVAR_DEFINE_BOOL(native_rt_skip_transfers, false, "GPU/Vulkan",
                     "Skip EDRAM ownership transfer draws on the host render "
                     "target path (breaks character shadows in this title)");
 
+REXCVAR_DEFINE_BOOL(native_rt_image_copies, false, "GPU/Vulkan",
+                    "Preserve matching single-sampled surfaces with native image copies on rebind")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 REXCVAR_DEFINE_BOOL(vulkan_2_10_10_10_exact, true, "GPU/Vulkan",
                     "Host render targets: store 2_10_10_10 color in the exact 10:10:10:2 format "
                     "instead of 8 bits per channel, keeping the guest's 10-bit color and 2-bit "
@@ -72,6 +87,33 @@ REXCVAR_DEFINE_BOOL(native_rt_skip_overwritten_transfers, true, "GPU/Vulkan",
                     "Native renderer: skip EDRAM ownership transfers into the parts of render "
                     "targets that the current draw (a clear) overwrites entirely");
 
+REXCVAR_DEFINE_BOOL(native_rt_cpu_vs_overwrite_proofs, true, "GPU/Vulkan",
+                    "Native renderer: also recognize draws that overwrite render targets "
+                    "entirely when their vertex shader isn't the XDK clear one (post-processing "
+                    "passes, for instance), by running it on the CPU");
+
+REXCVAR_DEFINE_BOOL(native_resolve_copy_free, false, "GPU/Vulkan",
+                    "Native renderer: when a resolve copies a whole render target into a "
+                    "texture and the next draw overwrites that render target entirely, let the "
+                    "texture take over the render target's image instead of copying it "
+                    "(resolution-scaled 8_8_8_8 and 2_10_10_10 resolves)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+REXCVAR_DEFINE_BOOL(native_resolve_copy_free_debug_writeback, false, "GPU/Vulkan",
+                    "Native renderer debugging: after a texture takes over a render target's "
+                    "image, write the resolved memory from it and reload the texture from that "
+                    "memory (checks the write-back of images taken over)");
+
+REXCVAR_DEFINE_BOOL(native_rt_clear_draws_as_clears, true, "GPU/Vulkan",
+                    "Native renderer: do the XDK's clear draws that replace everything they "
+                    "write with constant values as clears of the attachments, which the GPU can "
+                    "do without drawing every pixel (fast clears)");
+
+REXCVAR_DEFINE_BOOL(native_rt_debug_poison_overwrites, false, "GPU/Vulkan",
+                    "Native renderer debugging: before each draw proven to overwrite parts of "
+                    "render targets entirely, fill those parts with garbage. The final image "
+                    "must not change if the proofs are right");
+
 REXCVAR_DEFINE_BOOL(native_rt_defer_overwritten_transfers, true, "GPU/Vulkan",
                     "Native renderer: with native_rt_skip_overwritten_transfers, hold the rest "
                     "of such transfers back while the following draws keep clearing the same "
@@ -82,10 +124,47 @@ REXCVAR_DEFINE_BOOL(native_resolve, true, "GPU/Vulkan",
                     "that sample them instead of reloading those textures from guest memory")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+REXCVAR_DEFINE_BOOL(native_resolve_surface_aliases, true, "GPU/Vulkan",
+                    "Resolve depth/color aliases through native surface transfers")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+REXCVAR_DEFINE_BOOL(native_resolve_image_copies, false, "GPU/Vulkan",
+                    "Copy matching color resolves into separate native texture images")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 REXCVAR_DEFINE_BOOL(native_resolve_single_pass, true, "GPU/Vulkan",
                     "Native resolves also write the resolved guest memory in the same pass, "
                     "instead of dumping the render target to the EDRAM buffer and resolving it")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+REXCVAR_DEFINE_BOOL(native_resolve_buffers, false, "GPU/Vulkan",
+                    "Native renderer: write resolves into compact GPU buffers, then "
+                    "copy the results to the guest memory mirror for existing consumers")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+REXCVAR_DEFINE_BOOL(native_resolve_buffer_reads, false, "GPU/Vulkan",
+                    "Load textures directly from valid compact native resolve buffers")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(native_resolve_buffer_lazy_memory, false, "GPU/Vulkan",
+                    "With native resolve buffer reads, copy outputs to the compatibility "
+                    "memory buffers only when another consumer needs them")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+REXCVAR_DEFINE_BOOL(native_resolve_buffer_reuse, false, "GPU/Vulkan",
+                    "Reuse matching native GPU resolve buffers with ordered GPU dependencies")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+REXCVAR_DEFINE_BOOL(native_resolve_buffer_texture_first, false, "GPU/Vulkan",
+                    "Keep scaled resolves in native textures when no packed buffer is needed")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(native_resolve_fresh_initial, true, "GPU/Vulkan",
+                    "Resolves to memory no GPU work has written take the bytes around the "
+                    "drawn rectangle from guest memory (zero when scaled), not the guest "
+                    "memory mirror");
+REXCVAR_DEFINE_BOOL(native_resolve_composed_reads, true, "GPU/Vulkan",
+                    "Textures only partly covered by native resolve buffers are assembled "
+                    "from them and guest memory (zero when scaled), not read from the guest "
+                    "memory mirror");
 
 REXCVAR_DEFINE_BOOL(native_resolve_debug_skip_scaled_memory, false, "GPU/Vulkan",
                     "Measurement only, unsafe: with draw resolution scaling, native resolves keep "
@@ -379,6 +458,33 @@ const VulkanRenderTargetCache::TransferModeInfo
         {TransferOutput::kDepth, TransferPipelineLayoutIndex::kColorAndHostDepthBuffer},
         // kDepthAndHostDepthCopyToDepth
         {TransferOutput::kDepth, TransferPipelineLayoutIndex::kDepthAndHostDepthBuffer},
+};
+
+struct VulkanRenderTargetCache::NativeResolveBuffer {
+  VkBuffer buffer = VK_NULL_HANDLE;
+  VkDeviceMemory memory = VK_NULL_HANDLE;
+  VkDeviceSize capacity = 0;
+  uint64_t last_submission = 0;
+  VulkanSharedMemory* shared_memory = nullptr;
+  VulkanTextureCache* texture_cache = nullptr;
+  SharedMemory::WatchHandle watch = nullptr;
+  uint32_t base = 0;
+  uint32_t extent_start = 0;
+  uint32_t extent_length = 0;
+  bool scaled = false;
+  bool valid = false;
+  bool pending_memory = false;
+  bool padding_fresh = false;
+  uint32_t resolve_base = 0;
+  uint32_t resolve_pitch = 0;
+  uint32_t resolve_flags = 0;
+  uint32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+  // Written by resolves of other extents too (a smaller one into a larger
+  // one's buffer), so it holds memory several resolves build on.
+  bool shared = false;
+  // Shader exports may share a resource with CPU-owned input pages. Keep
+  // neighboring GPU pages available when only one input page is rewritten.
+  std::vector<uint8_t> valid_pages;
 };
 
 VulkanRenderTargetCache::VulkanRenderTargetCache(const RegisterFile& register_file,
@@ -692,20 +798,6 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
           vulkan_device, 256, 1, &descriptor_set_layout_size,
           descriptor_set_layout_sampled_image_x2_);
 
-  // EDRAM contents reinterpretation buffer.
-  // 90 MB with 9x resolution scaling - within the minimum
-  // maxStorageBufferRange.
-  if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
-          vulkan_device,
-          VkDeviceSize(xenos::kEdramSizeBytes *
-                       (draw_resolution_scale_x() * draw_resolution_scale_y())),
-          VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-          ui::vulkan::util::MemoryPurpose::kDeviceLocal, edram_buffer_, edram_buffer_memory_)) {
-    REXGPU_ERROR("VulkanRenderTargetCache: Failed to create the EDRAM buffer");
-    Shutdown();
-    return false;
-  }
   if (GetPath() == Path::kPixelShaderInterlock) {
     // The first operation will likely be drawing.
     edram_buffer_usage_ = EdramBufferUsage::kFragmentReadWrite;
@@ -751,22 +843,10 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
     Shutdown();
     return false;
   }
-  VkDescriptorBufferInfo edram_storage_buffer_descriptor_buffer_info;
-  edram_storage_buffer_descriptor_buffer_info.buffer = edram_buffer_;
-  edram_storage_buffer_descriptor_buffer_info.offset = 0;
-  edram_storage_buffer_descriptor_buffer_info.range = VK_WHOLE_SIZE;
-  VkWriteDescriptorSet edram_storage_buffer_descriptor_write;
-  edram_storage_buffer_descriptor_write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-  edram_storage_buffer_descriptor_write.pNext = nullptr;
-  edram_storage_buffer_descriptor_write.dstSet = edram_storage_buffer_descriptor_set_;
-  edram_storage_buffer_descriptor_write.dstBinding = 0;
-  edram_storage_buffer_descriptor_write.dstArrayElement = 0;
-  edram_storage_buffer_descriptor_write.descriptorCount = 1;
-  edram_storage_buffer_descriptor_write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-  edram_storage_buffer_descriptor_write.pImageInfo = nullptr;
-  edram_storage_buffer_descriptor_write.pBufferInfo = &edram_storage_buffer_descriptor_buffer_info;
-  edram_storage_buffer_descriptor_write.pTexelBufferView = nullptr;
-  dfn.vkUpdateDescriptorSets(device, 1, &edram_storage_buffer_descriptor_write, 0, nullptr);
+  if (!native_rt_mode_ && !EnsureEdramBuffer()) {
+    Shutdown();
+    return false;
+  }
 
   bool draw_resolution_scaled = IsDrawResolutionScaled();
 
@@ -1196,14 +1276,17 @@ void VulkanRenderTargetCache::Shutdown(bool from_destructor) {
   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
+  pending_copy_free_resolve_.active = false;
   ResetTraceDownload();
   ShutdownNativeResolve();
+  ClearNativeResolveBuffers();
 
   // Destroy all render targets before the descriptor set pool is destroyed -
   // may happen if shutting down the VulkanRenderTargetCache by destroying it,
   // so ShutdownCommon is called by the RenderTargetCache destructor, when it's
   // already too late.
   DestroyRetiredRenderTargetObjects(UINT64_MAX);
+  native_depth_snapshots_.clear();
   DestroyAllRenderTargets(true);
 
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device,
@@ -1269,6 +1352,7 @@ void VulkanRenderTargetCache::Shutdown(bool from_destructor) {
                                          transfer_passthrough_vertex_shader_);
   transfer_vertex_buffer_pool_.reset();
   edram_snapshot_restore_pool_.reset();
+  native_resolve_upload_pool_.reset();
 
   for (size_t i = 0; i < rex::countof(host_depth_store_pipelines_); ++i) {
     ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device,
@@ -1322,8 +1406,9 @@ void VulkanRenderTargetCache::ClearCache() {
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
 
-  // Held back transfers reference render targets the common ClearCache
-  // destroys.
+  // Pending work has been recorded before the idle wait. The common clear
+  // preserves render targets that still own tiles.
+  pending_copy_free_resolve_.active = false;
   deferred_transfer_targets_ = 0;
   for (std::vector<Transfer>& transfers : deferred_transfers_) {
     transfers.clear();
@@ -1332,6 +1417,21 @@ void VulkanRenderTargetCache::ClearCache() {
 
   // Called with the GPU idle.
   DestroyRetiredRenderTargetObjects(UINT64_MAX);
+  native_depth_snapshots_.clear();
+  // Live resolved pages remain authoritative after derived textures are gone.
+  {
+    auto lock = native_resolve_buffers_critical_region_.Acquire();
+    std::erase_if(native_resolve_buffers_, [&](const auto& buffer) {
+      if (buffer.use_count() != 1 || IsNativeResolveBufferLive(*buffer))
+        return false;
+      if (buffer->watch)
+        buffer->shared_memory->UnwatchMemoryRange(buffer->watch);
+      dfn.vkDestroyBuffer(device, buffer->buffer, nullptr);
+      dfn.vkFreeMemory(device, buffer->memory, nullptr);
+      native_resolve_buffer_bytes_ -= buffer->capacity;
+      return true;
+    });
+  }
 
   // Framebuffer objects must be destroyed because they reference views of
   // attachment images, which may be removed by the common ClearCache.
@@ -1350,7 +1450,22 @@ void VulkanRenderTargetCache::ClearCache() {
   RenderTargetCache::ClearCache();
 }
 
+void VulkanRenderTargetCache::ClearSharedMemoryCache(VulkanSharedMemory& shared_memory) {
+  auto lock = native_resolve_buffers_critical_region_.Acquire();
+  native_resolve_clearing_cache_ = true;
+  shared_memory.SharedMemory::ClearCache();
+  native_resolve_clearing_cache_ = false;
+  // The common clear releases individual watch nodes. Page owners use the
+  // persistent global watch; re-arm any older whole-range owner separately.
+  for (const auto& buffer : native_resolve_buffers_)
+    if (buffer->valid && buffer->valid_pages.empty() && buffer->shared_memory && !buffer->watch)
+      WatchNativeResolveBuffer(*buffer);
+}
+
 void VulkanRenderTargetCache::CompletedSubmissionUpdated() {
+  while (!native_depth_snapshots_.empty() &&
+         native_depth_snapshots_.front().first <= command_processor_.GetCompletedSubmission())
+    native_depth_snapshots_.pop_front();
   DestroyRetiredRenderTargetObjects(command_processor_.GetCompletedSubmission());
   if (edram_snapshot_restore_pool_) {
     edram_snapshot_restore_pool_->Reclaim(command_processor_.GetCompletedSubmission());
@@ -1358,11 +1473,17 @@ void VulkanRenderTargetCache::CompletedSubmissionUpdated() {
   if (transfer_vertex_buffer_pool_) {
     transfer_vertex_buffer_pool_->Reclaim(command_processor_.GetCompletedSubmission());
   }
+  if (native_resolve_upload_pool_) {
+    native_resolve_upload_pool_->Reclaim(command_processor_.GetCompletedSubmission());
+  }
 }
 
 void VulkanRenderTargetCache::EndSubmission() {
   if (edram_snapshot_restore_pool_) {
     edram_snapshot_restore_pool_->FlushWrites();
+  }
+  if (native_resolve_upload_pool_) {
+    native_resolve_upload_pool_->FlushWrites();
   }
   if (transfer_vertex_buffer_pool_) {
     transfer_vertex_buffer_pool_->FlushWrites();
@@ -1571,6 +1692,9 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
   written_address_out = 0;
   written_length_out = 0;
 
+  // A held back resolve is done first, as this one may use the same render
+  // target or texture.
+  FlushPendingCopyFreeResolve();
   // The resolve reads the render targets.
   FlushDeferredTransfers();
 
@@ -1656,17 +1780,69 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
 
   // Copying.
   bool copied = false;
-  // Resolved data still only in textures, in the range about to be written.
-  if (resolve_info.copy_dest_extent_length && !pending_scaled_resolve_memory_.empty()) {
-    PrepareScaledResolveMemoryForResolve(resolve_info.copy_dest_extent_start,
-                                         resolve_info.copy_dest_extent_length);
-  }
-  // Textures sampling the destination must be found while their data still
-  // matches memory, before the resolved range is invalidated.
+  // Find the target while it still matches memory. An image-only resolve
+  // retains the previous native version solely for its untouched padding.
   NativeResolvePlan native_resolve_plan;
   bool native_resolve_planned =
       native_resolve_enabled_ &&
       PrepareNativeResolve(resolve_info, texture_cache, native_resolve_plan);
+  std::shared_ptr<NativeResolveBuffer> native_padding_source;
+  uint32_t padding_page_mask = uint32_t(rex::memory::page_size()) - 1;
+  bool native_padding_fresh =
+      resolve_info.copy_dest_extent_length &&
+      !((resolve_info.copy_dest_extent_start | resolve_info.copy_dest_extent_length) &
+        padding_page_mask) &&
+      !shared_memory.IsRangeGpuWritten(resolve_info.copy_dest_extent_start,
+                                       resolve_info.copy_dest_extent_length);
+  auto find_padding_source = [&] {
+    auto global_lock = native_resolve_buffers_critical_region_.Acquire();
+    NativeResolveBuffer* source = FindNativeResolveBufferRange(
+        resolve_info.copy_dest_extent_start, resolve_info.copy_dest_extent_length, true);
+    if (source) {
+      if (source->padding_fresh && source->resolve_base == native_resolve_plan.dest_base &&
+          source->resolve_pitch == native_resolve_plan.dest_pitch_texels &&
+          source->resolve_flags == native_resolve_plan.memory_flags &&
+          native_resolve_plan.x0 <= source->x0 && native_resolve_plan.y0 <= source->y0 &&
+          native_resolve_plan.x1 >= source->x1 && native_resolve_plan.y1 >= source->y1) {
+        native_padding_fresh = true;
+        return;
+      }
+      for (const auto& candidate : native_resolve_buffers_) {
+        if (candidate.get() == source) {
+          native_padding_source = candidate;
+          break;
+        }
+      }
+    }
+  };
+  if (draw_resolution_scaled && native_resolve_planned) {
+    find_padding_source();
+  }
+  // Resolved data still only in textures, in the range about to be written.
+  if (resolve_info.copy_dest_extent_length && !pending_scaled_resolve_memory_.empty()) {
+    // Earlier resolves of another extent to the memory: from now on, resolves
+    // to it keep their memory in native buffers (see the texture-first choice
+    // below), the smaller ones writing into the larger ones' buffers.
+    uint64_t end = uint64_t(resolve_info.copy_dest_extent_start) +
+                   resolve_info.copy_dest_extent_length;
+    for (const PendingScaledResolveMemory& pending : pending_scaled_resolve_memory_) {
+      if (pending.extent_start < end &&
+          resolve_info.copy_dest_extent_start <
+              uint64_t(pending.extent_start) + pending.extent_length &&
+          (pending.extent_start != resolve_info.copy_dest_extent_start ||
+           pending.extent_length != resolve_info.copy_dest_extent_length)) {
+        multi_extent_resolve_bases_.insert(pending.dest_base);
+        multi_extent_resolve_bases_.insert(resolve_info.copy_dest_base_raw & 0x1FFFFFFF);
+      }
+    }
+    PrepareScaledResolveMemoryForResolve(resolve_info.copy_dest_extent_start,
+                                         resolve_info.copy_dest_extent_length,
+                                         native_resolve_planned ? &native_resolve_plan : nullptr,
+                                         native_padding_source, native_padding_fresh);
+    if (draw_resolution_scaled && native_resolve_planned && !native_padding_source) {
+      find_padding_source();
+    }
+  }
   if (!native_resolve_planned && native_resolve_enabled_ && resolve_info.copy_dest_extent_length) {
     // Reports resolves still done by dumping the EDRAM and running the
     // resolve shader (each distinct kind once).
@@ -1700,35 +1876,97 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
       REXCVAR_GET(native_resolve_single_pass) &&
       GetNativeResolvePipeline(native_resolve_plan.shader,
                                native_resolve_plan.targets[0].format) != VK_NULL_HANDLE;
-  if (resolve_info.copy_dest_extent_length && native_resolve_single_pass &&
-      draw_resolution_scaled) {
+  // Compact outputs fit in the first descriptor, including on devices where
+  // the scaled resolve cannot stand in for the whole shared-memory array.
+  bool native_buffer_candidate =
+      native_resolve_planned && REXCVAR_GET(native_resolve_buffers) &&
+      REXCVAR_GET(native_resolve_single_pass) &&
+      native_resolve_plan.targets[0].width >= native_resolve_plan.x1 &&
+      native_resolve_plan.targets[0].height >= native_resolve_plan.y1 &&
+      GetNativeResolvePipeline(native_resolve_plan.shader, native_resolve_plan.targets[0].format) !=
+          VK_NULL_HANDLE;
+  if (native_buffer_candidate && native_resolve_single_pass && draw_resolution_scaled &&
+      !native_resolve_plan.memory_only && REXCVAR_GET(native_resolve_buffer_texture_first) &&
+      REXCVAR_GET(native_resolve_scaled_lazy_memory) &&
+      (native_resolve_plan.memory_flags & kNativeResolveFlagMemoryScaled) &&
+      (native_padding_source || native_padding_fresh) &&
+      !multi_extent_resolve_bases_.count(native_resolve_plan.dest_base) &&
+      !OverlapsLiveNativeResolveBuffer(resolve_info.copy_dest_extent_start,
+                                       resolve_info.copy_dest_extent_length, true)) {
+    // The texture already owns the result. Packing a second full-resolution
+    // copy here costs bandwidth even when nothing needs the raw bytes. Unless
+    // native buffers hold memory there: other resolves to the same memory
+    // (smaller ones writing into a larger one's buffer, for instance) build
+    // on its bytes, which the texture alone would leave only in the mirror.
+    // Keep the compact buffer when a device splits guest memory into several
+    // bindings: the texture-only path can't bind the scaled output there.
+    native_buffer_candidate = false;
+  }
+  // Textures smaller than the rectangle can't take the memory writes with
+  // them, yet the native buffer of a larger resolve holding the destination
+  // must get them (or it would be outdated, see above): a memory-only resolve
+  // into that buffer, then one of only the textures.
+  bool memory_in_native_buffer = false;
+  if (native_buffer_candidate) {
+    // The compact resolve itself preserves the padding. Do not pin its
+    // previous allocation against in-place reuse for an image-only path that
+    // will not be taken.
+    native_padding_source.reset();
+  }
+  if (!native_buffer_candidate && native_resolve_planned &&
+      resolve_info.copy_dest_extent_length && !native_resolve_plan.memory_only &&
+      !IsNativeResolveDepthShader(native_resolve_plan.shader) &&
+      REXCVAR_GET(native_resolve_buffers) && REXCVAR_GET(native_resolve_single_pass) &&
+      IsInValidNativeResolveBuffer(
+          resolve_info.copy_dest_extent_start, resolve_info.copy_dest_extent_length,
+          native_resolve_plan.dest_base,
+          (native_resolve_plan.memory_flags & kNativeResolveFlagMemoryScaled) != 0)) {
+    NativeResolvePlan memory_plan;
+    memory_in_native_buffer =
+        PrepareNativeResolve(resolve_info, texture_cache, memory_plan, true) &&
+        memory_plan.memory_only &&
+        GetNativeResolvePipeline(memory_plan.shader, memory_plan.targets[0].format) !=
+            VK_NULL_HANDLE &&
+        TryNativeResolveBuffer(resolve_info, memory_plan, shared_memory, texture_cache,
+                               source_original_resolution);
+  }
+  if (resolve_info.copy_dest_extent_length && native_buffer_candidate &&
+      TryNativeResolveBuffer(resolve_info, native_resolve_plan, shared_memory, texture_cache,
+                             source_original_resolution)) {
+    written_address_out = resolve_info.copy_dest_extent_start;
+    written_length_out = resolve_info.copy_dest_extent_length;
+    copied = true;
+  } else if (memory_in_native_buffer) {
+    written_address_out = resolve_info.copy_dest_extent_start;
+    written_length_out = resolve_info.copy_dest_extent_length;
+    PerformNativeResolve(texture_cache, native_resolve_plan, false);
+    copied = true;
+  } else if (resolve_info.copy_dest_extent_length && native_resolve_single_pass &&
+             draw_resolution_scaled) {
     // The first target's draw writes the scaled resolve buffer, bound from the
     // destination's base (the address the scaled resolve shaders use).
     uint32_t bytes_per_block_log2 =
-        (native_resolve_plan.memory_flags & kNativeResolveFlagMemory64bpp) ? 3 : 2;
+        GetNativeResolveMemorySizeLog2(native_resolve_plan.memory_flags);
     uint32_t dest_range_unscaled = resolve_info.copy_dest_extent_start +
                                    resolve_info.copy_dest_extent_length -
                                    native_resolve_plan.dest_base;
-    uint64_t dest_base_scaled, dest_range_scaled, dest_use_start_scaled, dest_use_length_scaled;
-    VkDescriptorSet scaled_memory_descriptor_set = VK_NULL_HANDLE;
-    if (resolve_info.copy_dest_extent_start >= native_resolve_plan.dest_base &&
+    uint64_t dest_base_scaled = 0, dest_range_scaled = 0;
+    uint64_t dest_use_start_scaled = 0, dest_use_length_scaled = 0;
+    bool scaled_memory_range_valid =
+        resolve_info.copy_dest_extent_start >= native_resolve_plan.dest_base &&
         texture_cache.GetScaledResolveRange(native_resolve_plan.dest_base, dest_range_unscaled,
                                             bytes_per_block_log2, dest_base_scaled,
                                             dest_range_scaled) &&
         texture_cache.GetScaledResolveRange(
             resolve_info.copy_dest_extent_start, resolve_info.copy_dest_extent_length,
-            bytes_per_block_log2, dest_use_start_scaled, dest_use_length_scaled) &&
-        texture_cache.CommitScaledResolveRange(native_resolve_plan.dest_base, dest_range_unscaled,
-                                               bytes_per_block_log2)) {
-      scaled_memory_descriptor_set = command_processor_.AllocateSingleTransientDescriptor(
-          VulkanCommandProcessor::SingleTransientDescriptorLayout::kStorageBufferGuestShaders);
-    }
+            bytes_per_block_log2, dest_use_start_scaled, dest_use_length_scaled);
     // The memory is written from the first target only if something reads it
     // before it's replaced. Color targets hold the raw bits the memory would;
     // depth targets hold converted depth (invertible) but no stencil, which is
     // captured separately.
-    bool lazy_memory =
-        REXCVAR_GET(native_resolve_scaled_lazy_memory) && !native_resolve_plan.memory_only;
+    bool lazy_memory = REXCVAR_GET(native_resolve_scaled_lazy_memory) &&
+                       !native_resolve_plan.memory_only &&
+                       (native_padding_source || native_padding_fresh);
     uint32_t stencil_capture = UINT32_MAX;
     bool stencil_capture_quads = false;
     VkDescriptorSet stencil_capture_descriptor_set = VK_NULL_HANDLE;
@@ -1804,13 +2042,40 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
         }
       }
     }
+    // Texture-owned results need neither a mirror allocation nor its
+    // descriptor. Wait until stencil preflight proves whether memory must
+    // actually be written before committing the legacy destination.
+    VkDescriptorSet scaled_memory_descriptor_set = VK_NULL_HANDLE;
+    if (!lazy_memory &&
+        !(REXCVAR_GET(native_resolve_debug_skip_scaled_memory) &&
+          !native_resolve_plan.memory_only) &&
+        scaled_memory_range_valid &&
+        texture_cache.CommitScaledResolveRange(native_resolve_plan.dest_base, dest_range_unscaled,
+                                               bytes_per_block_log2)) {
+      scaled_memory_descriptor_set = command_processor_.AllocateSingleTransientDescriptor(
+          VulkanCommandProcessor::SingleTransientDescriptorLayout::kStorageBufferGuestShaders);
+    }
     if (lazy_memory) {
+      // Native buffers of earlier resolves this one fully replaces need no
+      // copy to the mirror when the range is marked as written.
+      PrepareNativeResolveMemoryForWrite(resolve_info.copy_dest_extent_start,
+                                         resolve_info.copy_dest_extent_length);
       texture_cache.MarkRangeAsResolved(resolve_info.copy_dest_extent_start,
                                         resolve_info.copy_dest_extent_length);
       written_address_out = resolve_info.copy_dest_extent_start;
       written_length_out = resolve_info.copy_dest_extent_length;
-      PerformNativeResolve(texture_cache, native_resolve_plan, false, VK_NULL_HANDLE,
-                           stencil_capture_descriptor_set);
+      if (stencil_capture_descriptor_set == VK_NULL_HANDLE &&
+          CanResolveCopyFree(native_resolve_plan, texture_cache)) {
+        // Held back until the next draw. The texture counts as written: nothing
+        // uses it before the copy or the exchange.
+        pending_copy_free_resolve_.active = true;
+        pending_copy_free_resolve_.plan = native_resolve_plan;
+        pending_copy_free_resolve_.texture_cache = &texture_cache;
+        texture_cache.EndNativeResolveWrite(native_resolve_plan.targets[0]);
+      } else {
+        PerformNativeResolve(texture_cache, native_resolve_plan, false, VK_NULL_HANDLE,
+                             stencil_capture_descriptor_set);
+      }
       if (stencil_capture_quads) {
         command_processor_.PushBufferMemoryBarrier(
             scaled_stencil_captures_[stencil_capture].buffer, 0, VK_WHOLE_SIZE,
@@ -1828,8 +2093,12 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
                                     native_resolve_plan.y1, verify_stencil_capture);
       }
       PendingScaledResolveMemory& pending = pending_scaled_resolve_memory_.emplace_back();
+      pending.shared_memory = &shared_memory;
+      pending.padding_source = std::move(native_padding_source);
+      pending.padding_fresh = native_padding_fresh;
       pending.is_depth = IsNativeResolveDepthShader(native_resolve_plan.shader);
-      pending.depth_float_view = native_resolve_plan.shader == NativeResolveShader::kDepthFloat;
+      pending.depth_float_view = GetSingleSampleNativeResolveShader(native_resolve_plan.shader) ==
+                                 NativeResolveShader::kDepthFloat;
       pending.flags = native_resolve_plan.flags;
       pending.stencil_capture = stencil_capture;
       pending.stencil_capture_quads = stencil_capture_quads;
@@ -1846,7 +2115,8 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
       pending.x1 = native_resolve_plan.x1;
       pending.y1 = native_resolve_plan.y1;
       pending.memory_flags = native_resolve_plan.memory_flags;
-      if (native_resolve_plan.shader == NativeResolveShader::kColorUnorm) {
+      if (GetSingleSampleNativeResolveShader(native_resolve_plan.shader) ==
+          NativeResolveShader::kColorUnorm) {
         pending.unorm_packing = uint32_t(native_resolve_plan.packing);
       }
       texture_cache.AddScaledMemoryPending(pending.texture, 1);
@@ -1877,6 +2147,17 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
       scaled_memory_write.pBufferInfo = &scaled_memory_buffer_info;
       scaled_memory_write.pTexelBufferView = nullptr;
       dfn.vkUpdateDescriptorSets(device, 1, &scaled_memory_write, 0, nullptr);
+      if (SharedMemory::CensusEnabled()) {
+        static uint32_t logged = 0;
+        if (logged < 32) {
+          ++logged;
+          REXGPU_INFO(
+              "[mirror-resolve-write] native resolve with memory not lazy to {:08X}+{:X}, "
+              "shader {}, memory only {}",
+              resolve_info.copy_dest_extent_start, resolve_info.copy_dest_extent_length,
+              uint32_t(native_resolve_plan.shader), native_resolve_plan.memory_only);
+        }
+      }
       texture_cache.UseScaledResolveBufferForWrite(dest_use_start_scaled, dest_use_length_scaled);
       texture_cache.MarkRangeAsResolved(resolve_info.copy_dest_extent_start,
                                         resolve_info.copy_dest_extent_length);
@@ -1917,6 +2198,20 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
     }
     copied = true;
   } else if (resolve_info.copy_dest_extent_length) {
+    if (command_processor_.native_gpu_diagnostics().enabled()) {
+      command_processor_.native_gpu_diagnostics().RecordDependency(
+          NativeGpuDiagnostics::Dependency::kResolveFallback, resolve_info.copy_dest_extent_length,
+          fmt::format(
+              "{} resolve to {:08X}, format {}, planned {}, compact candidate {}, single pass {}, "
+              "target {}x{}, rectangle {}x{}",
+              resolve_info.IsCopyingDepth() ? "depth" : "color", resolve_info.copy_dest_base,
+              uint32_t(resolve_info.copy_dest_info.copy_dest_format), native_resolve_planned,
+              native_buffer_candidate, native_resolve_single_pass,
+              native_resolve_planned ? native_resolve_plan.targets[0].width : 0,
+              native_resolve_planned ? native_resolve_plan.targets[0].height : 0,
+              native_resolve_planned ? native_resolve_plan.x1 : 0,
+              native_resolve_planned ? native_resolve_plan.y1 : 0));
+    }
     draw_util::ResolveCopyShaderConstants copy_shader_constants;
     uint32_t copy_group_count_x, copy_group_count_y;
     draw_util::ResolveCopyShaderIndex copy_shader =
@@ -2016,6 +2311,22 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
           dfn.vkUpdateDescriptorSets(device, 1, &write_descriptor_set_dest, 0, nullptr);
 
           // Submit the resolve.
+          if (SharedMemory::CensusEnabled()) {
+            static uint32_t logged = 0;
+            if (logged < 32) {
+              ++logged;
+              REXGPU_INFO(
+                  "[mirror-resolve-write] EDRAM copy (native resolve {}) to {:08X}+{:X}, "
+                  "{} source, rect ({},{}) {}x{}, dest format {}",
+                  native_resolve_planned ? "planned" : "not possible",
+                  resolve_info.copy_dest_extent_start, resolve_info.copy_dest_extent_length,
+                  resolve_info.IsCopyingDepth() ? "depth" : "color", resolve_info.rect_x0,
+                  resolve_info.rect_y0,
+                  uint32_t(resolve_info.coordinate_info.width_div_8) << 3,
+                  uint32_t(resolve_info.height_div_8) << 3,
+                  uint32_t(resolve_info.copy_dest_info.copy_dest_format));
+            }
+          }
           if (draw_resolution_scaled) {
             texture_cache.UseScaledResolveBufferForWrite(copy_dest_use_start, copy_dest_use_length);
           } else {
@@ -2056,7 +2367,15 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
           written_length_out = resolve_info.copy_dest_extent_length;
           copied = true;
           if (native_resolve_planned) {
-            PerformNativeResolve(texture_cache, native_resolve_plan, false);
+            if (CanResolveCopyFree(native_resolve_plan, texture_cache)) {
+              // Held back until the next draw, like with lazy scaled memory.
+              pending_copy_free_resolve_.active = true;
+              pending_copy_free_resolve_.plan = native_resolve_plan;
+              pending_copy_free_resolve_.texture_cache = &texture_cache;
+              texture_cache.EndNativeResolveWrite(native_resolve_plan.targets[0]);
+            } else {
+              PerformNativeResolve(texture_cache, native_resolve_plan, false);
+            }
           }
         }
       }
@@ -2073,6 +2392,10 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
     g_stencil_nonzero_clears.fetch_add(1, std::memory_order_relaxed);
   }
   if (clear_depth || clear_color) {
+    // A resolve must preserve the pre-clear contents. A held back copy still
+    // reads the source render target, and either clear may alias its EDRAM.
+    // Complete it before preparing the clear's ownership transfers.
+    FlushPendingCopyFreeResolve();
     switch (GetPath()) {
       case Path::kHostRenderTargets: {
         Transfer::Rectangle clear_rectangle;
@@ -2144,6 +2467,10 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
     cleared = true;
   }
 
+  if (copied && cleared && native_resolve_planned) {
+    command_processor_.native_gpu_diagnostics().RecordOperation(
+        NativeGpuDiagnostics::Operation::kResolve);
+  }
   return copied && cleared;
 }
 
@@ -2186,6 +2513,44 @@ bool VulkanRenderTargetCache::Update(bool is_rasterization_done,
                                   RtFormatName(key.is_depth, key.resource_format));
         }
         REXGPU_INFO("[rt-debug] bind with transfers:{}", bindings);
+      }
+      static const bool draw_log = std::getenv("REX_RT_DRAW_LOG") != nullptr;
+      if (draw_log && RtDebugLogActive()) {
+        const RegisterFile& regs = register_file();
+        auto initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
+        const Shader* pixel_shader = command_processor_.active_pixel_shader();
+        std::string bindings;
+        for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+          RenderTarget* render_target = depth_and_color_render_targets[i];
+          if (!render_target) {
+            continue;
+          }
+          RenderTargetKey key = render_target->key();
+          bindings += fmt::format(" {}{}:{}/{}", i ? "c" : "d", i ? i - 1 : 0,
+                                  uint32_t(key.base_tiles), uint32_t(key.pitch_tiles_at_32bpp));
+        }
+        Transfer::Rectangle rectangle = {};
+        bool exact_edges = false;
+        uint32_t overwritten = GetDrawOverwrittenRenderTargets(
+            normalized_depth_control, normalized_color_mask, vertex_shader, rectangle, &exact_edges);
+        REXGPU_INFO(
+            "[rt-draw] VS {:016X} PS {:016X} prim {} n {} src {} mask {:04X} blend0 {:08X} "
+            "vte {:08X} depth {:08X}{}{} overwrites {:#x} ({},{} {}x{}{}) loop16 {:08X} loop31 "
+            "{:08X} "
+            "idx {} swap {} offset {} min {} max {:X} vbind {}",
+            vertex_shader.ucode_data_hash(), pixel_shader ? pixel_shader->ucode_data_hash() : 0,
+            uint32_t(initiator.prim_type), uint32_t(initiator.num_indices),
+            uint32_t(initiator.source_select), normalized_color_mask,
+            regs[reg::RB_BLENDCONTROL::rt_register_indices[0]], regs[XE_GPU_REG_PA_CL_VTE_CNTL],
+            normalized_depth_control.value, bindings, any_transfers ? " XFER" : "", overwritten,
+            rectangle.x_pixels, rectangle.y_pixels, rectangle.width_pixels, rectangle.height_pixels,
+            exact_edges ? " exact" : "", regs[XE_GPU_REG_SHADER_CONSTANT_LOOP_00 + 16],
+            regs[XE_GPU_REG_SHADER_CONSTANT_LOOP_00 + 31],
+            initiator.index_size == xenos::IndexFormat::kInt32 ? 32 : 16,
+            uint32_t(regs.Get<reg::VGT_DMA_SIZE>().swap_mode),
+            regs.Get<reg::VGT_INDX_OFFSET>().indx_offset,
+            regs.Get<reg::VGT_MIN_VTX_INDX>().min_indx, regs.Get<reg::VGT_MAX_VTX_INDX>().max_indx,
+            vertex_shader.vertex_bindings().size());
       }
       bool skip_overwritten_transfers =
           native_rt_mode_ && REXCVAR_GET(native_rt_skip_overwritten_transfers);
@@ -2299,6 +2664,27 @@ bool VulkanRenderTargetCache::Update(bool is_rasterization_done,
       } else {
         PerformTransfersAndResolveClears(1 + xenos::kMaxColorRenderTargets,
                                          depth_and_color_render_targets, transfers);
+      }
+
+      if (REXCVAR_GET(native_rt_debug_poison_overwrites)) {
+        Transfer::Rectangle poison_rectangle;
+        uint32_t poison_targets =
+            GetDrawOverwrittenRenderTargets(normalized_depth_control, normalized_color_mask,
+                                            vertex_shader, poison_rectangle, nullptr);
+        if (poison_targets) {
+          RenderTarget* poison_render_targets[1 + xenos::kMaxColorRenderTargets] = {};
+          uint64_t poison_values[1 + xenos::kMaxColorRenderTargets];
+          std::array<std::vector<Transfer>, 1 + xenos::kMaxColorRenderTargets> no_transfers;
+          for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+            if (poison_targets & (uint32_t(1) << i)) {
+              poison_render_targets[i] = depth_and_color_render_targets[i];
+            }
+            poison_values[i] = 0x5A5AA5A55A5AA5A5ull;
+          }
+          PerformTransfersAndResolveClears(1 + xenos::kMaxColorRenderTargets,
+                                           poison_render_targets, no_transfers.data(),
+                                           poison_values, &poison_rectangle);
+        }
       }
 
       if (native_rt_mode_ && depth_and_color_render_targets[0]) {
@@ -2822,8 +3208,10 @@ bool VulkanRenderTargetCache::CreateRenderTargetImage(RenderTargetKey key, uint3
   }
   image_create_info.tiling = VK_IMAGE_TILING_OPTIMAL;
   image_create_info.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
-  if (REXCVAR_GET(native_rt_size_by_use)) {
-    // Growing copies the image.
+  if (key.is_depth || REXCVAR_GET(native_rt_size_by_use) || REXCVAR_GET(native_resolve_copy_free) ||
+      REXCVAR_GET(native_resolve_image_copies)) {
+    // Growing copies the image; textures that take over images are loaded
+    // with copies (and have the same usages).
     image_create_info.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
   }
   image_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
@@ -2864,6 +3252,26 @@ bool VulkanRenderTargetCache::CreateRenderTargetImage(RenderTargetKey key, uint3
     return false;
   }
 
+  VkExtent2D extent = {image_create_info.extent.width, image_create_info.extent.height};
+  if (!CreateRenderTargetImageViews(key, image, image_create_info.format, transfer_format,
+                                    is_srgb_view_needed, extent, image_out)) {
+    dfn.vkDestroyImage(device, image, nullptr);
+    dfn.vkFreeMemory(device, memory, nullptr);
+    return false;
+  }
+  image_out.image = image;
+  image_out.memory = memory;
+  image_out.tile_rows = tile_rows;
+  return true;
+}
+
+bool VulkanRenderTargetCache::CreateRenderTargetImageViews(
+    RenderTargetKey key, VkImage image, VkFormat format, VkFormat transfer_format,
+    bool is_srgb_view_needed, const VkExtent2D& extent, VulkanRenderTarget::Image& image_out) {
+  const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+
   // Create the image views.
 
   VkImageViewCreateInfo view_create_info;
@@ -2872,7 +3280,7 @@ bool VulkanRenderTargetCache::CreateRenderTargetImage(RenderTargetKey key, uint3
   view_create_info.flags = 0;
   view_create_info.image = image;
   view_create_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
-  view_create_info.format = image_create_info.format;
+  view_create_info.format = format;
   view_create_info.components.r = VK_COMPONENT_SWIZZLE_IDENTITY;
   view_create_info.components.g = VK_COMPONENT_SWIZZLE_IDENTITY;
   view_create_info.components.b = VK_COMPONENT_SWIZZLE_IDENTITY;
@@ -2884,11 +3292,8 @@ bool VulkanRenderTargetCache::CreateRenderTargetImage(RenderTargetKey key, uint3
     REXGPU_ERROR(
         "VulkanRenderTarget: Failed to create a {} view for a {}x{} {}xMSAA {} "
         "render target",
-        key.is_depth ? "depth" : "color", image_create_info.extent.width,
-        image_create_info.extent.height, uint32_t(1) << uint32_t(key.msaa_samples),
-        key.GetFormatName());
-    dfn.vkDestroyImage(device, image, nullptr);
-    dfn.vkFreeMemory(device, memory, nullptr);
+        key.is_depth ? "depth" : "color", extent.width, extent.height,
+        uint32_t(1) << uint32_t(key.msaa_samples), key.GetFormatName());
     return false;
   }
   VkImageView view_depth_stencil = VK_NULL_HANDLE;
@@ -2903,12 +3308,9 @@ bool VulkanRenderTargetCache::CreateRenderTargetImage(RenderTargetKey key, uint3
       REXGPU_ERROR(
           "VulkanRenderTarget: Failed to create a depth / stencil view for a "
           "{}x{} {}xMSAA {} render target",
-          image_create_info.extent.width, image_create_info.extent.height,
-          uint32_t(1) << uint32_t(key.msaa_samples),
+          extent.width, extent.height, uint32_t(1) << uint32_t(key.msaa_samples),
           xenos::GetDepthRenderTargetFormatName(key.GetDepthFormat()));
       dfn.vkDestroyImageView(device, view_depth_color, nullptr);
-      dfn.vkDestroyImage(device, image, nullptr);
-      dfn.vkFreeMemory(device, memory, nullptr);
       return false;
     }
     view_create_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -2916,13 +3318,10 @@ bool VulkanRenderTargetCache::CreateRenderTargetImage(RenderTargetKey key, uint3
       REXGPU_ERROR(
           "VulkanRenderTarget: Failed to create a stencil view for a {}x{} "
           "{}xMSAA render target",
-          image_create_info.extent.width, image_create_info.extent.height,
-          uint32_t(1) << uint32_t(key.msaa_samples),
+          extent.width, extent.height, uint32_t(1) << uint32_t(key.msaa_samples),
           xenos::GetDepthRenderTargetFormatName(key.GetDepthFormat()));
       dfn.vkDestroyImageView(device, view_depth_stencil, nullptr);
       dfn.vkDestroyImageView(device, view_depth_color, nullptr);
-      dfn.vkDestroyImage(device, image, nullptr);
-      dfn.vkFreeMemory(device, memory, nullptr);
       return false;
     }
   } else {
@@ -2932,30 +3331,25 @@ bool VulkanRenderTargetCache::CreateRenderTargetImage(RenderTargetKey key, uint3
         REXGPU_ERROR(
             "VulkanRenderTarget: Failed to create an sRGB view for a {}x{} "
             "{}xMSAA render target",
-            image_create_info.extent.width, image_create_info.extent.height,
-            uint32_t(1) << uint32_t(key.msaa_samples),
+            extent.width, extent.height, uint32_t(1) << uint32_t(key.msaa_samples),
             xenos::GetColorRenderTargetFormatName(key.GetColorFormat()));
         dfn.vkDestroyImageView(device, view_depth_color, nullptr);
-        dfn.vkDestroyImage(device, image, nullptr);
-        dfn.vkFreeMemory(device, memory, nullptr);
         return false;
       }
     }
-    if (transfer_format != image_create_info.format) {
+    if (transfer_format != format) {
       view_create_info.format = transfer_format;
       if (dfn.vkCreateImageView(device, &view_create_info, nullptr,
                                 &view_color_transfer_separate) != VK_SUCCESS) {
         REXGPU_ERROR(
             "VulkanRenderTarget: Failed to create a transfer view for a {}x{} "
             "{}xMSAA {} render target",
-            image_create_info.extent.width, image_create_info.extent.height,
-            uint32_t(1) << uint32_t(key.msaa_samples), key.GetFormatName());
+            extent.width, extent.height, uint32_t(1) << uint32_t(key.msaa_samples),
+            key.GetFormatName());
         if (view_srgb != VK_NULL_HANDLE) {
           dfn.vkDestroyImageView(device, view_srgb, nullptr);
         }
         dfn.vkDestroyImageView(device, view_depth_color, nullptr);
-        dfn.vkDestroyImage(device, image, nullptr);
-        dfn.vkFreeMemory(device, memory, nullptr);
         return false;
       }
     }
@@ -2976,8 +3370,6 @@ bool VulkanRenderTargetCache::CreateRenderTargetImage(RenderTargetKey key, uint3
       dfn.vkDestroyImageView(device, view_srgb, nullptr);
     }
     dfn.vkDestroyImageView(device, view_depth_color, nullptr);
-    dfn.vkDestroyImage(device, image, nullptr);
-    dfn.vkFreeMemory(device, memory, nullptr);
     return false;
   }
   VkDescriptorSet descriptor_set_transfer_source =
@@ -3017,16 +3409,29 @@ bool VulkanRenderTargetCache::CreateRenderTargetImage(RenderTargetKey key, uint3
   }
   dfn.vkUpdateDescriptorSets(device, key.is_depth ? 2 : 1, descriptor_set_write, 0, nullptr);
 
-  image_out.image = image;
-  image_out.memory = memory;
   image_out.view_depth_color = view_depth_color;
   image_out.view_depth_stencil = view_depth_stencil;
   image_out.view_stencil = view_stencil;
   image_out.view_srgb = view_srgb;
   image_out.view_color_transfer_separate = view_color_transfer_separate;
   image_out.descriptor_set_index_transfer_source = descriptor_set_index_transfer_source;
-  image_out.tile_rows = tile_rows;
   return true;
+  return true;
+}
+
+bool VulkanRenderTargetCache::CreateRenderTargetImageViewsForKey(
+    RenderTargetKey key, VkImage image, const VkExtent2D& extent,
+    VulkanRenderTarget::Image& image_out) {
+  VkFormat format, transfer_format;
+  if (key.is_depth) {
+    format = GetDepthVulkanFormat(key.GetDepthFormat());
+    transfer_format = format;
+  } else {
+    format = GetColorVulkanFormat(key.GetColorFormat());
+    transfer_format = GetColorOwnershipTransferVulkanFormat(key.GetColorFormat(), key.msaa_samples);
+  }
+  return CreateRenderTargetImageViews(key, image, format, transfer_format, false, extent,
+                                      image_out);
 }
 
 void VulkanRenderTargetCache::DestroyRenderTargetImage(bool is_depth,
@@ -3121,6 +3526,7 @@ void VulkanRenderTargetCache::EnsureRenderTargetTileRows(RenderTargetKey key,
       (xenos::kEdramTileHeightSamples >> uint32_t(key.msaa_samples >= xenos::MsaaSamples::k2X)) *
       GetRenderTargetScaleY(key);
   region.extent.depth = 1;
+  CountNativeSnapshot(kImageCopiesTileRows);
   command_processor_.deferred_command_buffer().CmdVkCopyImage(
       render_target->image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, new_image.image,
       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
@@ -3195,7 +3601,49 @@ void VulkanRenderTargetCache::GetEdramBufferUsageMasks(EdramBufferUsage usage,
   }
 }
 
+bool VulkanRenderTargetCache::EnsureEdramBuffer() {
+  if (edram_buffer_ != VK_NULL_HANDLE) {
+    return true;
+  }
+  auto& diagnostics = command_processor_.native_gpu_diagnostics();
+  diagnostics.RecordDependency(NativeGpuDiagnostics::Dependency::kEdram, 0,
+                                "allocate the EDRAM compatibility buffer");
+  VkDeviceSize size = VkDeviceSize(xenos::kEdramSizeBytes) *
+                      draw_resolution_scale_x() * draw_resolution_scale_y();
+  VkDeviceSize resident_size = 0;
+  const auto* device = command_processor_.GetVulkanDevice();
+  if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
+          device, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+          ui::vulkan::util::MemoryPurpose::kDeviceLocal, edram_buffer_, edram_buffer_memory_,
+          nullptr, &resident_size)) {
+    REXGPU_ERROR("VulkanRenderTargetCache: Failed to create the EDRAM buffer");
+    return false;
+  }
+  diagnostics.RecordAllocation(NativeGpuDiagnostics::Allocation::kEdram, size, resident_size);
+  VkDescriptorBufferInfo info{edram_buffer_, 0, VK_WHOLE_SIZE};
+  VkWriteDescriptorSet write = {};
+  write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  write.dstSet = edram_storage_buffer_descriptor_set_;
+  write.dstBinding = 0;
+  write.descriptorCount = 1;
+  write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  write.pBufferInfo = &info;
+  device->functions().vkUpdateDescriptorSets(device->device(), 1, &write, 0, nullptr);
+  return true;
+}
+
 void VulkanRenderTargetCache::UseEdramBuffer(EdramBufferUsage new_usage) {
+  // The detail looks up a symbol name: only when anything records it.
+  if (command_processor_.native_gpu_diagnostics().enabled()) {
+    command_processor_.native_gpu_diagnostics().RecordDependency(
+        NativeGpuDiagnostics::Dependency::kEdram, 0,
+        fmt::format("usage {} at {}", uint32_t(new_usage),
+                    SharedMemory::DescribeCodeAddress(__builtin_return_address(0))));
+  }
+  if (!EnsureEdramBuffer()) {
+    REX_FATAL("Unable to allocate the EDRAM compatibility buffer");
+  }
   // HAND PATCH: zero-initialize the EDRAM buffer the first time anything
   // uses it (uninitialized VRAM reads showed as green static in the
   // in-engine cutscenes / intro logos). Recorded through the deferred
@@ -3719,8 +4167,12 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(TransferShaderKey key)
   // Working with unsigned numbers for simplicity now, bitcasting to signed will
   // be done at texture fetch.
 
-  uint32_t tile_width_samples = xenos::kEdramTileWidthSamples * draw_resolution_scale_x();
-  uint32_t tile_height_samples = xenos::kEdramTileHeightSamples * draw_resolution_scale_y();
+  const bool resample = key.dest_original_resolution || key.source_original_resolution ||
+                        key.host_depth_source_original_resolution;
+  uint32_t tile_width_samples =
+      xenos::kEdramTileWidthSamples * (resample ? 1u : draw_resolution_scale_x());
+  uint32_t tile_height_samples =
+      xenos::kEdramTileHeightSamples * (resample ? 1u : draw_resolution_scale_y());
 
   // Split the destination pixel index into 32bpp tile and 32bpp-tile-relative
   // pixel index.
@@ -3738,6 +4190,35 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(TransferShaderKey key)
       builder.createRvalueSwizzle(spv::NoPrecision, type_float2,
                                   builder.createLoad(input_fragment_coord, spv::NoPrecision),
                                   uint_vector_temp));
+  const spv::Id dest_host_pixel_coord = dest_pixel_coord;
+  if (resample && !key.dest_original_resolution) {
+    id_vector_temp = {builder.makeUintConstant(draw_resolution_scale_x()),
+                      builder.makeUintConstant(draw_resolution_scale_y())};
+    dest_pixel_coord =
+        builder.createBinOp(spv::OpUDiv, type_uint2, dest_pixel_coord,
+                            builder.createCompositeConstruct(type_uint2, id_vector_temp));
+  }
+  auto source_image_coord = [&](spv::Id guest_coord, bool original_resolution) {
+    if (!resample || original_resolution)
+      return guest_coord;
+    const uint32_t scales[] = {draw_resolution_scale_x(), draw_resolution_scale_y()};
+    std::vector<spv::Id> coordinates;
+    for (uint32_t axis = 0; axis < 2; ++axis) {
+      spv::Id subpixel = key.dest_original_resolution
+                             ? builder.makeUintConstant(scales[axis] / 2u)
+                             : builder.createBinOp(spv::OpUMod, type_uint,
+                                                   builder.createCompositeExtract(
+                                                       dest_host_pixel_coord, type_uint, axis),
+                                                   builder.makeUintConstant(scales[axis]));
+      coordinates.push_back(builder.createBinOp(
+          spv::OpIAdd, type_int,
+          builder.createBinOp(spv::OpIMul, type_int,
+                              builder.createCompositeExtract(guest_coord, type_int, axis),
+                              builder.makeIntConstant(int32_t(scales[axis]))),
+          builder.createUnaryOp(spv::OpBitcast, type_int, subpixel)));
+    }
+    return builder.createCompositeConstruct(type_int2, coordinates);
+  };
   spv::Id dest_pixel_x = builder.createCompositeExtract(dest_pixel_coord, type_uint, 0);
   spv::Id const_dest_tile_width_pixels = builder.makeUintConstant(
       tile_width_samples >>
@@ -4170,6 +4651,9 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(TransferShaderKey key)
       source_sample_ids_int[1] = source_sample_ids_int[0];
     }
   }
+  for (uint32_t i = 0; i <= uint32_t(source_load_is_two_32bpp_samples); ++i)
+    source_coordinates[i] =
+        source_image_coord(source_coordinates[i], key.source_original_resolution);
   spv::Id source_color[2][4] = {};
   if (source_color_texture != spv::NoResult) {
     source_texture_parameters.sampler = builder.createLoad(source_color_texture, spv::NoPrecision);
@@ -5130,21 +5614,23 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(TransferShaderKey key)
                 spv::OpBitcast, type_int,
                 builder.createBinOp(
                     spv::OpIAdd, type_uint,
-                    builder.createBinOp(spv::OpIMul, type_uint,
-                                        builder.makeUintConstant(tile_width_samples >>
-                                                                 uint32_t(key.source_msaa_samples >=
-                                                                          xenos::MsaaSamples::k4X)),
-                                        host_depth_source_tile_index_x),
+                    builder.createBinOp(
+                        spv::OpIMul, type_uint,
+                        builder.makeUintConstant(tile_width_samples >>
+                                                 uint32_t(key.host_depth_source_msaa_samples >=
+                                                          xenos::MsaaSamples::k4X)),
+                        host_depth_source_tile_index_x),
                     host_depth_source_tile_pixel_x));
             spv::Id host_depth_source_pixel_y_int = builder.createUnaryOp(
                 spv::OpBitcast, type_int,
                 builder.createBinOp(
                     spv::OpIAdd, type_uint,
-                    builder.createBinOp(spv::OpIMul, type_uint,
-                                        builder.makeUintConstant(tile_height_samples >>
-                                                                 uint32_t(key.source_msaa_samples >=
-                                                                          xenos::MsaaSamples::k2X)),
-                                        host_depth_source_tile_index_y),
+                    builder.createBinOp(
+                        spv::OpIMul, type_uint,
+                        builder.makeUintConstant(tile_height_samples >>
+                                                 uint32_t(key.host_depth_source_msaa_samples >=
+                                                          xenos::MsaaSamples::k2X)),
+                        host_depth_source_tile_index_y),
                     host_depth_source_tile_pixel_y));
             // Load the host depth source.
             spv::Builder::TextureParameters host_depth_source_texture_parameters = {};
@@ -5154,7 +5640,8 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(TransferShaderKey key)
             id_vector_temp.push_back(host_depth_source_pixel_x_int);
             id_vector_temp.push_back(host_depth_source_pixel_y_int);
             host_depth_source_texture_parameters.coords =
-                builder.createCompositeConstruct(type_int2, id_vector_temp);
+                source_image_coord(builder.createCompositeConstruct(type_int2, id_vector_temp),
+                                   key.host_depth_source_original_resolution);
             if (key.host_depth_source_msaa_samples != xenos::MsaaSamples::k1X) {
               host_depth_source_texture_parameters.sample =
                   builder.createUnaryOp(spv::OpBitcast, type_int, host_depth_source_sample_id);
@@ -5652,6 +6139,202 @@ VkPipeline const* VulkanRenderTargetCache::GetTransferPipelines(TransferPipeline
   return transfer_pipelines_.emplace(key, pipelines).first->second.data();
 }
 
+bool VulkanRenderTargetCache::TryNativeSurfaceCopies(
+    uint32_t render_target_count, RenderTarget* const* render_targets,
+    const std::vector<Transfer>* render_target_transfers, const Transfer::Rectangle* cutout) {
+  if (!native_rt_mode_ || !REXCVAR_GET(native_rt_image_copies) ||
+      REXCVAR_GET(native_rt_skip_transfers) || !render_target_transfers ||
+      (!REXCVAR_GET(native_rt_size_by_use) && !REXCVAR_GET(native_resolve_copy_free))) {
+    return false;
+  }
+  struct Copy {
+    VulkanRenderTarget* source;
+    VulkanRenderTarget* dest;
+    std::vector<VkImageCopy> regions;
+  };
+  std::vector<Copy> copies;
+  std::vector<NativeSurfaceCopyRegion> surface_regions;
+  // Validate the whole batch before recording anything. Mixing an early
+  // image copy with a later shader transfer could change cross-copy ordering.
+  for (uint32_t i = 0; i < render_target_count; ++i) {
+    if (!render_targets[i]) {
+      continue;
+    }
+    auto& dest = *static_cast<VulkanRenderTarget*>(render_targets[i]);
+    RenderTargetKey dest_key = dest.key();
+    if (render_target_transfers[i].empty()) {
+      continue;
+    }
+    if (!dest_key.is_depth) {
+      switch (dest_key.GetColorFormat()) {
+        case xenos::ColorRenderTargetFormat::k_8_8_8_8:
+        case xenos::ColorRenderTargetFormat::k_2_10_10_10:
+        case xenos::ColorRenderTargetFormat::k_32_FLOAT:
+        case xenos::ColorRenderTargetFormat::k_32_32_FLOAT:
+          break;
+        default:
+          return false;
+      }
+    }
+    for (const Transfer& transfer : render_target_transfers[i]) {
+      auto& source = *static_cast<VulkanRenderTarget*>(transfer.source);
+      RenderTargetKey source_key = source.key();
+      if (source.image() == dest.image() || source_key.is_depth != dest_key.is_depth ||
+          source_key.resource_format != dest_key.resource_format ||
+          source_key.msaa_samples != xenos::MsaaSamples::k1X ||
+          dest_key.msaa_samples != xenos::MsaaSamples::k1X ||
+          GetRenderTargetScaleX(source_key) != GetRenderTargetScaleX(dest_key) ||
+          GetRenderTargetScaleY(source_key) != GetRenderTargetScaleY(dest_key) ||
+          (transfer.host_depth_source && transfer.host_depth_source != transfer.source)) {
+        return false;
+      }
+      Copy copy{&source, &dest, {}};
+      Transfer::Rectangle rectangles[Transfer::kMaxRectanglesWithCutout];
+      uint32_t count =
+          transfer.GetRectangles(dest_key.base_tiles, dest_key.GetPitchTiles(),
+                                 dest_key.msaa_samples, dest_key.Is64bpp(), rectangles, cutout);
+      uint32_t scale_x = GetRenderTargetScaleX(dest_key);
+      uint32_t scale_y = GetRenderTargetScaleY(dest_key);
+      for (uint32_t j = 0; j < count; ++j) {
+        const auto& rectangle = rectangles[j];
+        if (!BuildNativeSurfaceCopyRegions(
+                source_key.base_tiles, source_key.GetPitchTiles(), source.tile_rows(),
+                dest_key.base_tiles, dest_key.GetPitchTiles(), dest.tile_rows(),
+                xenos::kEdramTileWidthSamples >> uint32_t(dest_key.Is64bpp()), rectangle.x_pixels,
+                rectangle.y_pixels, rectangle.width_pixels, rectangle.height_pixels,
+                surface_regions)) {
+          return false;
+        }
+        for (const auto& region : surface_regions) {
+          VkImageCopy image_copy = {};
+          image_copy.srcSubresource = {
+              VkImageAspectFlags(dest_key.is_depth ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                                   : VK_IMAGE_ASPECT_COLOR_BIT),
+              0, 0, 1};
+          image_copy.dstSubresource = image_copy.srcSubresource;
+          image_copy.srcOffset = {int32_t(region.source_x * scale_x),
+                                  int32_t(region.source_y * scale_y), 0};
+          image_copy.dstOffset = {int32_t(region.dest_x * scale_x),
+                                  int32_t(region.dest_y * scale_y), 0};
+          image_copy.extent = {region.width * scale_x, region.height * scale_y, 1};
+          copy.regions.push_back(image_copy);
+          if (dest_key.is_depth) {
+            image_copy.srcSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+            image_copy.dstSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+            copy.regions.push_back(image_copy);
+          }
+        }
+      }
+      if (!copy.regions.empty()) {
+        copies.push_back(std::move(copy));
+      }
+    }
+  }
+  if (copies.empty()) {
+    return true;
+  }
+  for (const Copy& copy : copies) {
+    VkImageAspectFlags aspects = copy.dest->key().is_depth
+                                     ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT
+                                     : VK_IMAGE_ASPECT_COLOR_BIT;
+    auto transition = [&](VulkanRenderTarget& target, VkImageLayout layout, VkAccessFlags access) {
+      command_processor_.PushImageMemoryBarrier(
+          target.image(), ui::vulkan::util::InitializeSubresourceRange(aspects),
+          target.current_stage_mask(), VK_PIPELINE_STAGE_TRANSFER_BIT, target.current_access_mask(),
+          access, target.current_layout(), layout, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+          false);
+      target.SetUsage(VK_PIPELINE_STAGE_TRANSFER_BIT, access, layout);
+    };
+    transition(*copy.source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT);
+    transition(*copy.dest, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT);
+    command_processor_.SubmitBarriers(true);
+    CountNativeSnapshot(kImageCopiesSurface);
+    command_processor_.deferred_command_buffer().CmdVkCopyImage(
+        copy.source->image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, copy.dest->image(),
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(copy.regions.size()), copy.regions.data());
+  }
+  // The caller next enters the draw render pass, whose attachments expect
+  // their draw layouts. A bound attachment may also have been a copy source.
+  for (uint32_t i = 0; i < render_target_count; ++i) {
+    if (!render_targets[i]) {
+      continue;
+    }
+    auto& target = *static_cast<VulkanRenderTarget*>(render_targets[i]);
+    VkPipelineStageFlags stage;
+    VkAccessFlags access;
+    VkImageLayout layout;
+    target.GetDrawUsage(&stage, &access, &layout);
+    command_processor_.PushImageMemoryBarrier(
+        target.image(),
+        ui::vulkan::util::InitializeSubresourceRange(
+            target.key().is_depth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT
+                                  : VK_IMAGE_ASPECT_COLOR_BIT),
+        target.current_stage_mask(), stage, target.current_access_mask(), access,
+        target.current_layout(), layout, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
+    target.SetUsage(stage, access, layout);
+  }
+  static uint64_t batches = 0;
+  if (++batches <= 8 || !(batches & 255)) {
+    size_t regions = 0;
+    for (const Copy& copy : copies) {
+      regions += copy.regions.size();
+    }
+    REXGPU_INFO("[native-surface-copy] {} surface copies, {} regions ({})", copies.size(),
+                regions, batches);
+  }
+  return true;
+}
+
+VulkanRenderTargetCache::VulkanRenderTarget* VulkanRenderTargetCache::SnapshotNativeHostDepth(
+    VulkanRenderTarget& source) {
+  const auto key = source.key();
+  VulkanRenderTarget::Image image;
+  if (!CreateRenderTargetImage(key, source.tile_rows(), image))
+    return nullptr;
+  auto snapshot = std::make_unique<VulkanRenderTarget>(key, *this, image);
+  command_processor_.EndRenderPass();
+  auto range = ui::vulkan::util::InitializeSubresourceRange(VK_IMAGE_ASPECT_DEPTH_BIT |
+                                                            VK_IMAGE_ASPECT_STENCIL_BIT);
+  command_processor_.PushImageMemoryBarrier(
+      source.image(), range, source.current_stage_mask(), VK_PIPELINE_STAGE_TRANSFER_BIT,
+      source.current_access_mask(), VK_ACCESS_TRANSFER_READ_BIT, source.current_layout(),
+      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+  command_processor_.PushImageMemoryBarrier(
+      snapshot->image(), range, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+      0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+  command_processor_.SubmitBarriers(true);
+  std::array<VkImageCopy, 2> regions = {};
+  for (uint32_t i = 0; i < regions.size(); ++i) {
+    auto& region = regions[i];
+    region.srcSubresource.aspectMask = i ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+    region.srcSubresource.layerCount = 1;
+    region.dstSubresource = region.srcSubresource;
+    region.extent.width = key.GetWidth() * GetRenderTargetScaleX(key);
+    region.extent.height =
+        source.tile_rows() *
+        (xenos::kEdramTileHeightSamples >> uint32_t(key.msaa_samples >= xenos::MsaaSamples::k2X)) *
+        GetRenderTargetScaleY(key);
+    region.extent.depth = 1;
+  }
+  CountNativeSnapshot(kImageCopiesDepthSnapshot);
+  command_processor_.deferred_command_buffer().CmdVkCopyImage(
+      source.image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, snapshot->image(),
+      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(regions.size()), regions.data());
+  source.SetUsage(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                  VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+  snapshot->SetUsage(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+  snapshot->uniform_stencil() = source.uniform_stencil();
+  auto* result = snapshot.get();
+  native_depth_snapshots_.emplace_back(command_processor_.GetCurrentSubmission(),
+                                       std::move(snapshot));
+  if (++native_depth_snapshot_count_ <= 8 || !(native_depth_snapshot_count_ & 255))
+    REXGPU_INFO("[native-depth-snapshot] {} in-place depth versions retained as images",
+                native_depth_snapshot_count_);
+  return result;
+}
+
 void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
     uint32_t render_target_count, RenderTarget* const* render_targets,
     const std::vector<Transfer>* render_target_transfers,
@@ -5664,38 +6347,36 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
   DeferredCommandBuffer& command_buffer = command_processor_.deferred_command_buffer();
 
   bool resolve_clear_needed = render_target_resolve_clear_values && resolve_clear_rectangle;
-  // Transfers from or to original resolution render targets would need
-  // resampling between the resolution scales (and the host depth store works
-  // with the scaled EDRAM buffer layout), so they're dropped. The games they're
-  // used for only move dead data that way - a shadow map overlapping the old
-  // main depth buffer, or a render target cleared right after taking over.
-  std::array<std::vector<Transfer>, 1 + xenos::kMaxColorRenderTargets> scale_kept_transfers;
+  std::array<std::vector<Transfer>, 1 + xenos::kMaxColorRenderTargets> native_transfers;
+  bool needs_depth_snapshot = false;
   if (render_target_transfers) {
-    bool any_dropped = false;
+    for (uint32_t i = 0; i < render_target_count && !needs_depth_snapshot; ++i)
+      needs_depth_snapshot =
+          render_targets[i] &&
+          std::any_of(render_target_transfers[i].begin(), render_target_transfers[i].end(),
+                      [&](const Transfer& transfer) {
+                        return transfer.host_depth_source == render_targets[i];
+                      });
+  }
+  if (needs_depth_snapshot) {
+    assert_true(render_target_count <= native_transfers.size());
+    bool replaced = false;
     for (uint32_t i = 0; i < render_target_count; ++i) {
-      if (!render_targets[i]) {
-        continue;
-      }
-      bool dest_original = render_targets[i]->key().original_resolution;
-      for (const Transfer& transfer : render_target_transfers[i]) {
-        if (dest_original || transfer.source->key().original_resolution ||
-            (transfer.host_depth_source &&
-             transfer.host_depth_source->key().original_resolution)) {
-          any_dropped = true;
+      native_transfers[i] = render_target_transfers[i];
+      RenderTarget* snapshot = nullptr;
+      for (auto& transfer : native_transfers[i]) {
+        if (!render_targets[i] || transfer.host_depth_source != render_targets[i])
           continue;
+        if (!snapshot)
+          snapshot = SnapshotNativeHostDepth(*static_cast<VulkanRenderTarget*>(render_targets[i]));
+        if (snapshot) {
+          transfer.host_depth_source = snapshot;
+          replaced = true;
         }
-        scale_kept_transfers[i].push_back(transfer);
       }
     }
-    if (any_dropped) {
-      static bool dropped_logged = false;
-      if (!dropped_logged) {
-        dropped_logged = true;
-        REXGPU_INFO(
-            "Dropping EDRAM ownership transfers involving original resolution render targets");
-      }
-      render_target_transfers = scale_kept_transfers.data();
-    }
+    if (replaced)
+      render_target_transfers = native_transfers.data();
   }
   for (uint32_t i = 0; i < render_target_count; ++i) {
     RenderTarget* render_target = render_targets[i];
@@ -5733,9 +6414,15 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
   if (any_transfers && command_processor_.gpu_profiler().enabled()) {
     transfer_profile_scope.emplace(command_processor_);
   }
+  if (!resolve_clear_needed &&
+      TryNativeSurfaceCopies(render_target_count, render_targets, render_target_transfers,
+                             resolve_clear_rectangle)) {
+    return;
+  }
   if (render_target_transfers) {
-    // Reports EDRAM emulation still at work: each distinct pair of render
-    // targets data moves between because the guest reinterprets EDRAM.
+    // Surface reinterpretations sample native images. Only the preserved
+    // host-depth copy case needs the EDRAM buffer; UseEdramBuffer records that
+    // dependency separately, without limiting the cumulative count.
     static std::unordered_set<uint64_t> transfer_pairs_logged;
     for (uint32_t i = 0; i < render_target_count; ++i) {
       if (!render_targets[i] || transfer_pairs_logged.size() >= 64) {
@@ -5746,8 +6433,9 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
         RenderTargetKey source_key = transfer.source->key();
         if (transfer_pairs_logged.insert((uint64_t(dest_key.key) << 32) | source_key.key).second) {
           REXGPU_INFO(
-              "[native-fallback] EDRAM transfer into the {} render target at {} (pitch {}, {}x "
+              "[{}] Surface transfer into the {} render target at {} (pitch {}, {}x "
               "MSAA, format {}) from the {} one at {} (pitch {}, {}x MSAA, format {})",
+              transfer.host_depth_source == render_targets[i] ? "native-fallback" : "native-surface-transfer",
               dest_key.is_depth ? "depth" : "color", uint32_t(dest_key.base_tiles),
               uint32_t(dest_key.pitch_tiles_at_32bpp), 1u << uint32_t(dest_key.msaa_samples),
               uint32_t(dest_key.resource_format), source_key.is_depth ? "depth" : "color",
@@ -6080,6 +6768,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
       TransferShaderKey new_transfer_shader_key;
       new_transfer_shader_key.dest_msaa_samples = dest_rt_key.msaa_samples;
       new_transfer_shader_key.dest_resource_format = dest_rt_key.resource_format;
+      new_transfer_shader_key.dest_original_resolution = dest_rt_key.original_resolution;
       uint32_t stencil_clear_rectangle_count = 0;
       for (uint32_t j = 0; j <= uint32_t(need_stencil_bit_draws); ++j) {
         // j == 0 - color or depth.
@@ -6112,13 +6801,19 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
           RenderTargetKey source_rt_key = source_vulkan_rt.key();
           new_transfer_shader_key.source_msaa_samples = source_rt_key.msaa_samples;
           new_transfer_shader_key.source_resource_format = source_rt_key.resource_format;
+          new_transfer_shader_key.source_original_resolution = source_rt_key.original_resolution;
           bool host_depth_source_is_copy = host_depth_source_vulkan_rt == &dest_vulkan_rt;
+          new_transfer_shader_key.host_depth_source_original_resolution =
+              host_depth_source_vulkan_rt && !host_depth_source_is_copy
+                  ? host_depth_source_vulkan_rt->key().original_resolution
+                  : 0;
           // The host depth copy buffer has only raw samples.
           new_transfer_shader_key.host_depth_source_msaa_samples =
               (host_depth_source_vulkan_rt && !host_depth_source_is_copy)
                   ? host_depth_source_vulkan_rt->key().msaa_samples
                   : xenos::MsaaSamples::k1X;
           if (j) {
+            new_transfer_shader_key.host_depth_source_original_resolution = 0;
             new_transfer_shader_key.mode = source_rt_key.is_depth
                                                ? TransferMode::kDepthToStencilBit
                                                : TransferMode::kColorToStencilBit;
@@ -6215,13 +6910,13 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
             const Transfer::Rectangle& stencil_clear_rectangle =
                 transfer_stencil_clear_rectangles[j];
             stencil_clear_rect_write_ptr->rect.offset.x =
-                int32_t(stencil_clear_rectangle.x_pixels * draw_resolution_scale_x());
+                int32_t(stencil_clear_rectangle.x_pixels * GetRenderTargetScaleX(dest_rt_key));
             stencil_clear_rect_write_ptr->rect.offset.y =
-                int32_t(stencil_clear_rectangle.y_pixels * draw_resolution_scale_y());
+                int32_t(stencil_clear_rectangle.y_pixels * GetRenderTargetScaleY(dest_rt_key));
             stencil_clear_rect_write_ptr->rect.extent.width =
-                stencil_clear_rectangle.width_pixels * draw_resolution_scale_x();
+                stencil_clear_rectangle.width_pixels * GetRenderTargetScaleX(dest_rt_key);
             stencil_clear_rect_write_ptr->rect.extent.height =
-                stencil_clear_rectangle.height_pixels * draw_resolution_scale_y();
+                stencil_clear_rectangle.height_pixels * GetRenderTargetScaleY(dest_rt_key);
             stencil_clear_rect_write_ptr->baseArrayLayer = 0;
             stencil_clear_rect_write_ptr->layerCount = 1;
             ++stencil_clear_rect_write_ptr;
@@ -6243,8 +6938,10 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
       transfer_viewport.minDepth = 0.0f;
       transfer_viewport.maxDepth = 1.0f;
       command_processor_.SetViewport(transfer_viewport);
-      float pixels_to_ndc_x = (2.0f / transfer_viewport.width) * float(draw_resolution_scale_x());
-      float pixels_to_ndc_y = (2.0f / transfer_viewport.height) * float(draw_resolution_scale_y());
+      float pixels_to_ndc_x =
+          (2.0f / transfer_viewport.width) * float(GetRenderTargetScaleX(dest_rt_key));
+      float pixels_to_ndc_y =
+          (2.0f / transfer_viewport.height) * float(GetRenderTargetScaleY(dest_rt_key));
       VkRect2D transfer_scissor;
       transfer_scissor.offset.x = 0;
       transfer_scissor.offset.y = 0;
@@ -7414,6 +8111,8 @@ namespace {
 // The XDK's internal clear vertex shader (D3DDevice_Clear): screen-space xyz
 // from its only vertex stream straight to the position, and the clear color.
 constexpr uint64_t kXdkClearVertexShaderHash = 0x0A6D1DD7767FDF27;
+// Its pixel shader for color clears: the interpolated clear color to oC0.
+constexpr uint64_t kXdkClearPixelShaderHash = 0x2E372EA28CC404B7;
 }  // namespace
 
 void VulkanRenderTargetCache::FlushDeferredTransfers() {
@@ -7487,9 +8186,8 @@ void VulkanRenderTargetCache::UpdateUniformStencil(VulkanRenderTarget& depth_ren
   stencil_ref_mask_bf.value = regs[XE_GPU_REG_RB_STENCILREFMASK_BF];
   Transfer::Rectangle rectangle;
   bool exact_edges;
-  if ((GetDrawOverwrittenRenderTargets(normalized_depth_control, normalized_color_mask,
-                                       vertex_shader, rectangle, &exact_edges) &
-       1) &&
+  if (GetDrawOverwrittenRenderTargets(normalized_depth_control, normalized_color_mask,
+                                      vertex_shader, rectangle, &exact_edges, 1) &&
       exact_edges) {
     // The stencil in the rectangle is replaced with the reference value.
     uint32_t value = stencil_ref_mask.stencilref;
@@ -7570,13 +8268,29 @@ bool VulkanRenderTargetCache::GetUniformStencil(VulkanRenderTarget& depth_render
 
 uint32_t VulkanRenderTargetCache::GetDrawOverwrittenRenderTargets(
     reg::RB_DEPTHCONTROL normalized_depth_control, uint32_t normalized_color_mask,
-    const Shader& vertex_shader, Transfer::Rectangle& rectangle_out,
-    bool* exact_edges_out) const {
+    const Shader& vertex_shader, Transfer::Rectangle& rectangle_out, bool* exact_edges_out,
+    uint32_t candidate_targets, bool depth_without_stencil) const {
   if (exact_edges_out) {
     *exact_edges_out = false;
   }
+  // Coverage alone doesn't prove an overwrite if depth or stencil can reject
+  // fragments. Those pixels still need their previous color, depth and stencil,
+  // even with opaque blending and full write masks.
+  if ((normalized_depth_control.z_enable &&
+       normalized_depth_control.zfunc != xenos::CompareFunction::kAlways) ||
+      (normalized_depth_control.stencil_enable &&
+       (normalized_depth_control.stencilfunc != xenos::CompareFunction::kAlways ||
+        (normalized_depth_control.backface_enable &&
+         normalized_depth_control.stencilfunc_bf != xenos::CompareFunction::kAlways)))) {
+    return 0;
+  }
   const RegisterFile& regs = register_file();
-  if (vertex_shader.ucode_data_hash() != kXdkClearVertexShaderHash) {
+  // The XDK's clear vertex shader takes the screen-space positions straight
+  // from its only vertex stream. Any other vertex shader the CPU interpreter
+  // can run (post-processing passes, for instance) is run for the 3 vertices.
+  bool xdk_clear_vs = vertex_shader.ucode_data_hash() == kXdkClearVertexShaderHash;
+  static const bool cross_check = std::getenv("REX_RT_OVERWRITE_CROSSCHECK") != nullptr;
+  if (!xdk_clear_vs && !REXCVAR_GET(native_rt_cpu_vs_overwrite_proofs)) {
     return 0;
   }
   auto draw_initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
@@ -7585,19 +8299,70 @@ uint32_t VulkanRenderTargetCache::GetDrawOverwrittenRenderTargets(
       draw_initiator.source_select != xenos::SourceSelect::kAutoIndex) {
     return 0;
   }
-  const std::vector<Shader::VertexBinding>& bindings = vertex_shader.vertex_bindings();
-  if (bindings.size() != 1 || bindings[0].stride_words < 3) {
+  // The render targets the draw replaces wherever it covers, checked before
+  // the coverage, which may need the vertex shader to be run.
+  uint32_t overwritten = 0;
+  // Depth and stencil both fully replaced (or only the depth).
+  if (depth_without_stencil) {
+    if (normalized_depth_control.z_enable && normalized_depth_control.z_write_enable &&
+        normalized_depth_control.zfunc == xenos::CompareFunction::kAlways) {
+      overwritten |= 1;
+    }
+  } else if (normalized_depth_control.z_enable && normalized_depth_control.z_write_enable &&
+      normalized_depth_control.zfunc == xenos::CompareFunction::kAlways &&
+      normalized_depth_control.stencil_enable &&
+      normalized_depth_control.stencilfunc == xenos::CompareFunction::kAlways &&
+      normalized_depth_control.stencilzpass == xenos::StencilOp::kReplace &&
+      regs.Get<reg::RB_STENCILREFMASK>().stencilwritemask == 0xFF) {
+    bool back_replaced = true;
+    if (normalized_depth_control.backface_enable) {
+      reg::RB_STENCILREFMASK stencil_ref_mask_bf;
+      stencil_ref_mask_bf.value = regs[XE_GPU_REG_RB_STENCILREFMASK_BF];
+      back_replaced = normalized_depth_control.stencilfunc_bf == xenos::CompareFunction::kAlways &&
+                      normalized_depth_control.stencilzpass_bf == xenos::StencilOp::kReplace &&
+                      stencil_ref_mask_bf.stencilwritemask == 0xFF;
+    }
+    if (back_replaced) {
+      overwritten |= 1;
+    }
+  }
+  for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+    // The normalized mask has components the format doesn't have set too.
+    if (((normalized_color_mask >> (4 * i)) & 0b1111) != 0b1111) {
+      continue;
+    }
+    auto blend_control = regs.Get<reg::RB_BLENDCONTROL>(reg::RB_BLENDCONTROL::rt_register_indices[i]);
+    if (blend_control.color_srcblend != xenos::BlendFactor::kOne ||
+        blend_control.color_destblend != xenos::BlendFactor::kZero ||
+        blend_control.color_comb_fcn != xenos::BlendOp::kAdd ||
+        blend_control.alpha_srcblend != xenos::BlendFactor::kOne ||
+        blend_control.alpha_destblend != xenos::BlendFactor::kZero ||
+        blend_control.alpha_comb_fcn != xenos::BlendOp::kAdd) {
+      continue;
+    }
+    overwritten |= uint32_t(1) << (1 + i);
+  }
+  overwritten &= candidate_targets;
+  if (!overwritten) {
     return 0;
   }
-  uint32_t stride = bindings[0].stride_words;
-  xenos::xe_gpu_vertex_fetch_t fetch = regs.GetVertexFetch(bindings[0].fetch_constant);
-  if (fetch.type != xenos::FetchConstantType::kVertex || fetch.size < stride * 2 + 3) {
-    return 0;
-  }
-  const float* vertices =
-      memory_.TranslatePhysical<const float*>(fetch.address * sizeof(uint32_t));
-  if (!vertices) {
-    return 0;
+  uint32_t stride = 0;
+  xenos::xe_gpu_vertex_fetch_t fetch = {};
+  const float* vertices = nullptr;
+  if (xdk_clear_vs) {
+    const std::vector<Shader::VertexBinding>& bindings = vertex_shader.vertex_bindings();
+    if (bindings.size() != 1 || bindings[0].stride_words < 3) {
+      return 0;
+    }
+    stride = bindings[0].stride_words;
+    fetch = regs.GetVertexFetch(bindings[0].fetch_constant);
+    if (fetch.type != xenos::FetchConstantType::kVertex || fetch.size < stride * 2 + 3) {
+      return 0;
+    }
+    vertices = memory_.TranslatePhysical<const float*>(fetch.address * sizeof(uint32_t));
+    if (!vertices) {
+      return 0;
+    }
   }
 
   auto sc_mode_cntl = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
@@ -7629,18 +8394,68 @@ uint32_t VulkanRenderTargetCache::GetDrawOverwrittenRenderTargets(
     std::memcpy(&value, &regs[index], sizeof(value));
     return value;
   };
-  bool clip_disable = regs.Get<reg::PA_CL_CLIP_CNTL>().clip_disable;
+  auto clip_cntl = regs.Get<reg::PA_CL_CLIP_CNTL>();
+  bool clip_disable = clip_cntl.clip_disable;
+  if (!clip_disable && clip_cntl.ucp_ena) {
+    // User clip planes.
+    return 0;
+  }
   float half_pixel_offset =
       regs.Get<reg::PA_SU_VTX_CNTL>().pix_center == xenos::PixelCenter::kD3DZero ? 0.5f : 0.0f;
+  // REX_RT_OVERWRITE_CROSSCHECK: for XDK clears, also run the shader on the CPU
+  // and log where the two disagree (validation of the interpreter path).
+  float interpreted_positions[3][4];
+  bool interpreted = false;
+  if (!xdk_clear_vs || cross_check) {
+    interpreted = draw_extent_estimator().GetAutoIndexedVertexPositions(vertex_shader, 3,
+                                                                        interpreted_positions);
+    if (!xdk_clear_vs && !interpreted) {
+      return 0;
+    }
+  }
   int32_t x_fixed[3], y_fixed[3];
   for (uint32_t i = 0; i < 3; ++i) {
-    const float* vertex = vertices + stride * i;
-    float x = xenos::GpuSwap(vertex[0], fetch.endian);
-    float y = xenos::GpuSwap(vertex[1], fetch.endian);
-    float z = xenos::GpuSwap(vertex[2], fetch.endian);
-    // w is 1. Anything that could be clipped makes the coverage unknown.
-    if (!clip_disable && !(z >= 0.0f && z <= 1.0f)) {
-      return 0;
+    float x, y;
+    if (xdk_clear_vs) {
+      const float* vertex = vertices + stride * i;
+      x = xenos::GpuSwap(vertex[0], fetch.endian);
+      y = xenos::GpuSwap(vertex[1], fetch.endian);
+      float z = xenos::GpuSwap(vertex[2], fetch.endian);
+      // w is 1. Anything that could be clipped makes the coverage unknown.
+      if (!clip_disable && !(z >= 0.0f && z <= 1.0f)) {
+        return 0;
+      }
+      if (cross_check && i == 0) {
+        static std::atomic<uint32_t> checks{0};
+        uint32_t n = ++checks;
+        if (!(n & (n - 1))) {
+          REXGPU_INFO("[rt-overwrite-check] XDK clear #{}: CPU interpreter {}", n,
+                      interpreted ? "ran" : "could not run");
+        }
+      }
+      if (interpreted) {
+        const float* p = interpreted_positions[i];
+        if (p[0] != x || p[1] != y || p[2] != z || p[3] != 1.0f) {
+          REXGPU_INFO("[rt-overwrite-check] VS {:016X} vertex {}: memory ({},{},{}) CPU ({},{},{},{})",
+                      vertex_shader.ucode_data_hash(), i, x, y, z, p[0], p[1], p[2], p[3]);
+        }
+      }
+    } else {
+      // The position as the host gets it: the shader may return 1/W, and Z/W
+      // instead of Z (VTX_W0_FMT and VTX_Z_FMT, see the shader translator).
+      const float* p = interpreted_positions[i];
+      float w = vte_cntl.vtx_w0_fmt ? p[3] : 1.0f / p[3];
+      float z = vte_cntl.vtx_z_fmt ? p[2] * w : p[2];
+      // Anything that could be clipped makes the coverage unknown.
+      if (!(w > 0.0f) || (!clip_disable && !(z >= 0.0f && z <= w))) {
+        return 0;
+      }
+      x = p[0];
+      y = p[1];
+      if (!vte_cntl.vtx_xy_fmt) {
+        x /= w;
+        y /= w;
+      }
     }
     if (vte_cntl.vport_x_scale_ena) {
       x *= reg_float(XE_GPU_REG_PA_CL_VPORT_XSCALE);
@@ -7720,41 +8535,14 @@ uint32_t VulkanRenderTargetCache::GetDrawOverwrittenRenderTargets(
     return 0;
   }
 
-  uint32_t overwritten = 0;
-  // Depth and stencil both fully replaced.
-  if (normalized_depth_control.z_enable && normalized_depth_control.z_write_enable &&
-      normalized_depth_control.zfunc == xenos::CompareFunction::kAlways &&
-      normalized_depth_control.stencil_enable &&
-      normalized_depth_control.stencilfunc == xenos::CompareFunction::kAlways &&
-      normalized_depth_control.stencilzpass == xenos::StencilOp::kReplace &&
-      regs.Get<reg::RB_STENCILREFMASK>().stencilwritemask == 0xFF) {
-    bool back_replaced = true;
-    if (normalized_depth_control.backface_enable) {
-      reg::RB_STENCILREFMASK stencil_ref_mask_bf;
-      stencil_ref_mask_bf.value = regs[XE_GPU_REG_RB_STENCILREFMASK_BF];
-      back_replaced = normalized_depth_control.stencilfunc_bf == xenos::CompareFunction::kAlways &&
-                      normalized_depth_control.stencilzpass_bf == xenos::StencilOp::kReplace &&
-                      stencil_ref_mask_bf.stencilwritemask == 0xFF;
+  if (overwritten && cross_check && !xdk_clear_vs) {
+    static std::mutex proven_mutex;
+    static std::unordered_set<uint64_t> proven_shaders;
+    std::lock_guard<std::mutex> lock(proven_mutex);
+    if (proven_shaders.insert(vertex_shader.ucode_data_hash()).second) {
+      REXGPU_INFO("[rt-overwrite-check] VS {:016X} proven to overwrite ({},{})-({},{}), targets {:X}",
+                  vertex_shader.ucode_data_hash(), x0, y0, x1, y1, overwritten);
     }
-    if (back_replaced) {
-      overwritten |= 1;
-    }
-  }
-  for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
-    // The normalized mask has components the format doesn't have set too.
-    if (((normalized_color_mask >> (4 * i)) & 0b1111) != 0b1111) {
-      continue;
-    }
-    auto blend_control = regs.Get<reg::RB_BLENDCONTROL>(reg::RB_BLENDCONTROL::rt_register_indices[i]);
-    if (blend_control.color_srcblend != xenos::BlendFactor::kOne ||
-        blend_control.color_destblend != xenos::BlendFactor::kZero ||
-        blend_control.color_comb_fcn != xenos::BlendOp::kAdd ||
-        blend_control.alpha_srcblend != xenos::BlendFactor::kOne ||
-        blend_control.alpha_destblend != xenos::BlendFactor::kZero ||
-        blend_control.alpha_comb_fcn != xenos::BlendOp::kAdd) {
-      continue;
-    }
-    overwritten |= uint32_t(1) << (1 + i);
   }
   if (overwritten) {
     // In render target pixels, which are samples when multisampled surfaces
@@ -7770,6 +8558,198 @@ uint32_t VulkanRenderTargetCache::GetDrawOverwrittenRenderTargets(
     rectangle_out.height_pixels = uint32_t(y1 - y0) << y_log2;
   }
   return overwritten;
+}
+
+bool VulkanRenderTargetCache::ClearDrawAsAttachmentClear(
+    reg::RB_DEPTHCONTROL normalized_depth_control, uint32_t normalized_color_mask,
+    const Shader& vertex_shader, const Shader* pixel_shader) {
+  if (!native_rt_mode_ || GetPath() != Path::kHostRenderTargets ||
+      !REXCVAR_GET(native_rt_clear_draws_as_clears) ||
+      vertex_shader.ucode_data_hash() != kXdkClearVertexShaderHash ||
+      (pixel_shader && pixel_shader->ucode_data_hash() != kXdkClearPixelShaderHash) ||
+      command_processor_.IsHostOcclusionQueryActive() ||
+      last_update_render_pass_key_.color_rts_use_transfer_formats ||
+      !last_update_framebuffer_) {
+    return false;
+  }
+  const RegisterFile& regs = register_file();
+  RenderTarget* const* render_targets = last_update_accumulated_render_targets();
+
+  // Everything the draw writes must be overwritten entirely in the rectangle.
+  uint32_t written = 0;
+  bool writes_stencil = false;
+  if (render_targets[0]) {
+    auto stencil_ref_mask = regs.Get<reg::RB_STENCILREFMASK>();
+    writes_stencil =
+        normalized_depth_control.stencil_enable && stencil_ref_mask.stencilwritemask;
+    if (normalized_depth_control.backface_enable) {
+      reg::RB_STENCILREFMASK stencil_ref_mask_bf;
+      stencil_ref_mask_bf.value = regs[XE_GPU_REG_RB_STENCILREFMASK_BF];
+      writes_stencil |=
+          normalized_depth_control.stencil_enable && stencil_ref_mask_bf.stencilwritemask;
+    }
+    if ((normalized_depth_control.z_enable && normalized_depth_control.z_write_enable) ||
+        writes_stencil) {
+      written |= 1;
+    }
+  }
+  for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+    if (render_targets[1 + i] && ((normalized_color_mask >> (4 * i)) & 0b1111)) {
+      written |= uint32_t(1) << (1 + i);
+    }
+  }
+  if (!written) {
+    return false;
+  }
+  Transfer::Rectangle rectangle;
+  // A draw that keeps the stencil only needs the depth replaced, and then
+  // clears only the depth.
+  if ((GetDrawOverwrittenRenderTargets(normalized_depth_control, normalized_color_mask,
+                                       vertex_shader, rectangle, nullptr, written,
+                                       !writes_stencil) &
+       written) != written) {
+    return false;
+  }
+  auto sc_mode_cntl = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
+  if (sc_mode_cntl.poly_offset_front_enable || sc_mode_cntl.poly_offset_back_enable ||
+      sc_mode_cntl.poly_offset_para_enable) {
+    return false;
+  }
+
+  // The clear values, constant across the vertices: the clear vertex shader
+  // takes xyz (w = 1) and the color from its only vertex stream, and the pixel
+  // shader outputs the interpolated color.
+  const std::vector<Shader::VertexBinding>& bindings = vertex_shader.vertex_bindings();
+  if (bindings.size() != 1 || bindings[0].stride_words < 7) {
+    return false;
+  }
+  uint32_t stride = bindings[0].stride_words;
+  xenos::xe_gpu_vertex_fetch_t fetch = regs.GetVertexFetch(bindings[0].fetch_constant);
+  if (fetch.type != xenos::FetchConstantType::kVertex || fetch.size < stride * 2 + 7) {
+    return false;
+  }
+  const uint32_t* vertices =
+      memory_.TranslatePhysical<const uint32_t*>(fetch.address * sizeof(uint32_t));
+  if (!vertices) {
+    return false;
+  }
+  uint32_t values[5];
+  for (uint32_t i = 0; i < 3; ++i) {
+    for (uint32_t j = 0; j < 5; ++j) {
+      // z, then RGBA.
+      uint32_t value = xenos::GpuSwap(vertices[stride * i + 2 + j], fetch.endian);
+      if (!i) {
+        values[j] = value;
+      } else if (value != values[j]) {
+        return false;
+      }
+    }
+  }
+  float z, color[4];
+  std::memcpy(&z, &values[0], sizeof(float));
+  std::memcpy(color, &values[1], sizeof(color));
+
+  VkClearAttachment attachments[1 + xenos::kMaxColorRenderTargets];
+  uint32_t attachment_count = 0;
+  bool original_resolution = false, scaled = false;
+  for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+    if (!(written & (uint32_t(1) << i))) {
+      continue;
+    }
+    RenderTargetKey key = render_targets[i]->key();
+    (key.original_resolution ? original_resolution : scaled) = true;
+    VkClearAttachment& attachment = attachments[attachment_count++];
+    std::memset(&attachment, 0, sizeof(attachment));
+    if (!i) {
+      // The depth the draw writes: the shader passes z through (times 1 plus
+      // 0 with these viewport parameters) and the viewport maps [0, 1] to
+      // [0, z_max] - exact only for a power of two z_max. Only for a float
+      // host depth buffer, which the clear value goes to unconverted.
+      if (GetDepthVulkanFormat(key.GetDepthFormat()) != VK_FORMAT_D32_SFLOAT_S8_UINT) {
+        return false;
+      }
+      draw_util::ViewportInfo viewport_info;
+      const ui::vulkan::VulkanDevice::Properties& device_properties =
+          command_processor_.GetVulkanDevice()->properties();
+      draw_util::GetHostViewportInfo(
+          regs, draw_resolution_scale_x(), draw_resolution_scale_y(), false,
+          device_properties.maxViewportDimensions[0], device_properties.maxViewportDimensions[1],
+          true, normalized_depth_control, depth_float24_convert_in_pixel_shader(), true, false,
+          viewport_info);
+      if (viewport_info.ndc_scale[2] != 1.0f || viewport_info.ndc_offset[2] != 0.0f ||
+          viewport_info.z_min != 0.0f ||
+          (viewport_info.z_max != 1.0f && viewport_info.z_max != 0.5f) || !(z >= 0.0f) ||
+          !(z <= 1.0f) || (z == 0.0f && std::signbit(z))) {
+        return false;
+      }
+      auto stencil_ref_mask = regs.Get<reg::RB_STENCILREFMASK>();
+      if (writes_stencil && normalized_depth_control.backface_enable) {
+        reg::RB_STENCILREFMASK stencil_ref_mask_bf;
+        stencil_ref_mask_bf.value = regs[XE_GPU_REG_RB_STENCILREFMASK_BF];
+        if (stencil_ref_mask_bf.stencilref != stencil_ref_mask.stencilref) {
+          return false;
+        }
+      }
+      attachment.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+      if (writes_stencil) {
+        attachment.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+      }
+      attachment.clearValue.depthStencil.depth = z * viewport_info.z_max;
+      attachment.clearValue.depthStencil.stencil = stencil_ref_mask.stencilref;
+    } else {
+      // Unorm formats only, which store the clamped color the same way from
+      // a clear value as from the pixel shader, without an exponent bias.
+      switch (key.GetColorFormat()) {
+        case xenos::ColorRenderTargetFormat::k_8_8_8_8:
+        case xenos::ColorRenderTargetFormat::k_2_10_10_10:
+        case xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10:
+          break;
+        default:
+          return false;
+      }
+      if (regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[i - 1])
+              .color_exp_bias) {
+        return false;
+      }
+      for (uint32_t j = 0; j < 4; ++j) {
+        if (!std::isfinite(color[j])) {
+          return false;
+        }
+        attachment.clearValue.color.float32[j] = color[j];
+      }
+      attachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+      // Subpass color attachments are indexed by the guest render target.
+      attachment.colorAttachment = i - 1;
+    }
+  }
+  if (original_resolution && scaled) {
+    return false;
+  }
+  uint32_t scale_x = original_resolution ? 1 : draw_resolution_scale_x();
+  uint32_t scale_y = original_resolution ? 1 : draw_resolution_scale_y();
+  VkClearRect clear_rect;
+  clear_rect.rect.offset.x = int32_t(rectangle.x_pixels * scale_x);
+  clear_rect.rect.offset.y = int32_t(rectangle.y_pixels * scale_y);
+  clear_rect.rect.extent.width = rectangle.width_pixels * scale_x;
+  clear_rect.rect.extent.height = rectangle.height_pixels * scale_y;
+  clear_rect.baseArrayLayer = 0;
+  clear_rect.layerCount = 1;
+  const VkExtent2D& host_extent = last_update_framebuffer_->host_extent;
+  if (uint32_t(clear_rect.rect.offset.x) + clear_rect.rect.extent.width > host_extent.width ||
+      uint32_t(clear_rect.rect.offset.y) + clear_rect.rect.extent.height > host_extent.height) {
+    return false;
+  }
+
+  command_processor_.SubmitBarriersAndEnterRenderTargetCacheRenderPass(last_update_render_pass_,
+                                                                      last_update_framebuffer_);
+  command_processor_.deferred_command_buffer().CmdVkClearAttachments(attachment_count, attachments,
+                                                                     1, &clear_rect);
+  if (RtDebugLogActive()) {
+    REXGPU_INFO("[rt-debug] clear draw done as a clear of targets {:#x} in ({},{}) {}x{}", written,
+                rectangle.x_pixels, rectangle.y_pixels, rectangle.width_pixels,
+                rectangle.height_pixels);
+  }
+  return true;
 }
 
 namespace {
@@ -7795,6 +8775,14 @@ layout(push_constant) uniform XeNativeResolveConstants {
   uint xe_native_resolve_scale;
   uint xe_native_resolve_stencil_capture_origin;
   uint xe_native_resolve_stencil_capture_pitch_quads;
+  uint xe_native_resolve_memory_base_dwords;
+  uint xe_native_resolve_dest_height;
+  uint xe_native_resolve_dest_slice;
+  float xe_native_resolve_exp_bias;
+  uint xe_native_resolve_sample_select;
+  uint xe_native_resolve_sample_map;
+  uint xe_native_resolve_source_layout;
+  uint xe_native_resolve_destination_packing;
 };
 #if XE_NATIVE_RESOLVE_FLOAT_OUTPUT
 layout(location = 0) out vec4 xe_native_resolve_output_float;
@@ -7828,6 +8816,27 @@ void XeSharedMemoryStore(uint address_dwords, uint value) {
   }
 #endif
 }
+void XeSharedMemoryStoreMasked(uint address_dwords, uint mask, uint value) {
+#if XE_SHARED_MEMORY_BINDING_COUNT_LOG2 == 0
+  atomicAnd(xe_shared_memory[0].data[address_dwords], ~mask);
+  atomicOr(xe_shared_memory[0].data[address_dwords], value & mask);
+#else
+  const uint binding_address_bits = 27u - uint(XE_SHARED_MEMORY_BINDING_COUNT_LOG2);
+  uint binding_address = address_dwords & ((1u << binding_address_bits) - 1u);
+  #define XE_NATIVE_MASKED_STORE(i) \
+    atomicAnd(xe_shared_memory[i].data[binding_address], ~mask); \
+    atomicOr(xe_shared_memory[i].data[binding_address], value & mask)
+  switch (address_dwords >> binding_address_bits) {
+    case 0u: XE_NATIVE_MASKED_STORE(0); break;
+    case 1u: XE_NATIVE_MASKED_STORE(1); break;
+    #if XE_SHARED_MEMORY_BINDING_COUNT_LOG2 >= 2
+    case 2u: XE_NATIVE_MASKED_STORE(2); break;
+    case 3u: XE_NATIVE_MASKED_STORE(3); break;
+    #endif
+  }
+  #undef XE_NATIVE_MASKED_STORE
+#endif
+}
 )";
 
 // Addressing shared with the scaled memory write-back compute shader; uses
@@ -7840,6 +8849,18 @@ int XeTiledOffset2D(int x, int y, uint pitch, uint bytes_per_block_log2) {
   int offset = macro + ((micro & ~0xF) << 1) + (micro & 0xF) + ((y & 1) << 4);
   return ((offset & ~0x1FF) << 3) + ((y & 16) << 7) + ((offset & 0x1C0) << 2) +
          (((((y & 8) >> 2) + (x >> 3)) & 3) << 6) + (offset & 0x3F);
+}
+uint XeTiledOffset3D(uvec3 p, uint pitch, uint height, uint size_log2) {
+  uint outer = ((p.y >> 4u) + (p.z >> 2u) * (height >> 4u)) * (pitch >> 5u);
+  uint macro = ((((p.x >> 5u) + outer) << (size_log2 + 6u)) & 0xFFFFFFFu) << 1u;
+  uint micro = ((p.x & 7u) + ((p.y & 6u) << 2u)) << size_log2;
+  uint bank = ((p.y >> 3u) + (p.z >> 2u)) & 1u;
+  uint pipe = bank + ((((p.x >> 3u) + (bank << 1u)) & 3u) << 1u);
+  uint offset = ((macro + (micro & ~15u)) << 1u) + (micro & 15u) +
+                ((p.z & 3u) << (size_log2 + 6u)) + ((p.y & 1u) << 4u);
+  uint address = (bank << 3u) + ((offset >> 6u) & 7u);
+  address = ((address << 3u) + (pipe & ~1u)) << 2u;
+  return ((address + (offset & ~511u)) << 3u) + (offset & 63u);
 }
 uint XeEndianSwap32(uint value, uint endian) {
   if (endian == 1u || endian == 2u) {
@@ -7862,7 +8883,8 @@ uint XeEndianSwap32(uint value, uint endian) {
 // GPUs have no instruction for).
 uint XeNativeResolveScaledOffset(ivec2 host_texel, uint bytes_per_block_log2) {
   uvec2 scale = uvec2(xe_native_resolve_scale & 0xFFu, (xe_native_resolve_scale >> 8u) & 0xFFu);
-  uint group_texels_log2 = 4u - bytes_per_block_log2;
+  uint group_bytes_log2 = bytes_per_block_log2 == 0u ? 3u : 4u;
+  uint group_texels_log2 = group_bytes_log2 - bytes_per_block_log2;
   uvec2 position = uvec2(host_texel);
   uvec2 host_group = uvec2(position.x >> group_texels_log2, position.y);
   uvec2 guest_group, host_group_in_guest_group;
@@ -7879,8 +8901,20 @@ uint XeNativeResolveScaledOffset(ivec2 host_texel, uint bytes_per_block_log2) {
   uint host_group_index = host_group_in_guest_group.x * scale.y + host_group_in_guest_group.y;
   uint guest_offset = uint(XeTiledOffset2D(int(guest_group_origin.x), int(guest_group_origin.y),
                                            xe_native_resolve_dest_pitch, bytes_per_block_log2));
-  return guest_offset * (scale.x * scale.y) + (host_group_index << 4u) +
+  return guest_offset * (scale.x * scale.y) + (host_group_index << group_bytes_log2) +
          ((position.x & ((1u << group_texels_log2) - 1u)) << bytes_per_block_log2);
+}
+uint XeNativeResolveScaledOffset3D(ivec2 texel, uint size_log2, uint height, uint slice) {
+  uvec2 scale = uvec2(xe_native_resolve_scale & 255u, (xe_native_resolve_scale >> 8u) & 255u);
+  uint group_bytes_log2 = size_log2 == 0u ? 3u : 4u;
+  uint group_log2 = group_bytes_log2 - size_log2;
+  uvec2 host_group = uvec2(uint(texel.x) >> group_log2, uint(texel.y));
+  uvec2 guest_group = host_group / scale;
+  uvec2 subpixel = host_group - guest_group * scale;
+  uint tiled = XeTiledOffset3D(uvec3(guest_group.x << group_log2, guest_group.y, slice),
+                               xe_native_resolve_dest_pitch, height, size_log2);
+  return tiled * (scale.x * scale.y) + ((subpixel.x * scale.y + subpixel.y) << group_bytes_log2) +
+         ((uint(texel.x) & ((1u << group_log2) - 1u)) << size_log2);
 }
 )";
 
@@ -7888,28 +8922,60 @@ constexpr char kNativeResolveFragmentShaderFunctions[] = R"(
 bool XeNativeResolveMemoryIs64bpp() {
   return (xe_native_resolve_flags & 64u) != 0u;
 }
-// Dword address in the bound memory of this fragment's texel.
-uint XeNativeResolveMemoryAddress() {
+uint XeNativeResolveMemorySizeLog2() {
+  return (xe_native_resolve_flags & 262144u) != 0u ? (xe_native_resolve_flags >> 15u) & 7u
+                                                 : XeNativeResolveMemoryIs64bpp() ? 3u : 2u;
+}
+// Byte address in the bound memory of this fragment's texel.
+uint XeNativeResolveMemoryByteAddress() {
   ivec2 texel = ivec2(gl_FragCoord.xy);
-  uint bytes_per_block_log2 = XeNativeResolveMemoryIs64bpp() ? 3u : 2u;
+  uint bytes_per_block_log2 = XeNativeResolveMemorySizeLog2();
+  bool array = (xe_native_resolve_flags & 2048u) != 0u;
   if ((xe_native_resolve_flags & 128u) != 0u) {
-    return XeNativeResolveScaledOffset(texel, bytes_per_block_log2) >> 2u;
+    uint offset = array ? XeNativeResolveScaledOffset3D(texel, bytes_per_block_log2,
+                                                       xe_native_resolve_dest_height,
+                                                       xe_native_resolve_dest_slice)
+                        : XeNativeResolveScaledOffset(texel, bytes_per_block_log2);
+    return offset - xe_native_resolve_memory_base_dwords * 4u;
   }
-  return xe_native_resolve_dest_base_dwords +
+  if (array)
+    return xe_native_resolve_dest_base_dwords * 4u +
+           (XeTiledOffset3D(uvec3(texel, xe_native_resolve_dest_slice),
+                             xe_native_resolve_dest_pitch, xe_native_resolve_dest_height,
+                             bytes_per_block_log2)) - xe_native_resolve_memory_base_dwords * 4u;
+  return xe_native_resolve_dest_base_dwords * 4u +
          (uint(XeTiledOffset2D(texel.x, texel.y, xe_native_resolve_dest_pitch,
-                               bytes_per_block_log2)) >> 2u);
+                               bytes_per_block_log2))) -
+         xe_native_resolve_memory_base_dwords * 4u;
 }
 // Stores the fragment's texel where the EDRAM resolve would write it. (Each
 // fragment writing its own texel measured faster than one fragment per 16 bytes
 // writing the whole run.)
-void XeNativeResolveStoreMemory(uvec2 words) {
-  bool is_64bpp = XeNativeResolveMemoryIs64bpp();
-  uint endian = (xe_native_resolve_flags >> 4u) & 3u;
-  uint address = XeNativeResolveMemoryAddress();
-  XeSharedMemoryStore(address, XeEndianSwap32(words.x, endian));
-  if (is_64bpp) {
-    XeSharedMemoryStore(address + 1u, XeEndianSwap32(words.y, endian));
+void XeNativeResolveStoreMemory(uvec4 words) {
+  uint size_log2 = XeNativeResolveMemorySizeLog2();
+  uint endian = ((xe_native_resolve_flags >> 4u) & 3u) |
+                ((xe_native_resolve_flags >> 8u) & 4u);
+  uint byte_address = XeNativeResolveMemoryByteAddress();
+  uint address = byte_address >> 2u;
+  // Extended swaps apply within one destination texel. A 32-bit resolve does
+  // not permute adjacent pixels when given an 8-in-64/128 mode.
+  if (size_log2 < 2u) {
+    uint value = words.x;
+    if (size_log2 == 1u && endian == 1u)
+      value = ((value & 255u) << 8u) | ((value >> 8u) & 255u);
+    uint mask = size_log2 == 1u ? 65535u : 255u;
+    uint shift = (byte_address & 3u) * 8u;
+    XeSharedMemoryStoreMasked(address, mask << shift, (value & mask) << shift);
+  } else {
+    uint word_xor = size_log2 >= 3u && endian == 4u ? 1u : size_log2 == 4u && endian == 5u ? 3u : 0u;
+    uint word_endian = endian < 4u ? endian
+        : (size_log2 >= 3u && endian == 4u) || (size_log2 == 4u && endian == 5u) ? 2u : 0u;
+    for (uint word = 0u; word < (1u << (size_log2 - 2u)); ++word)
+      XeSharedMemoryStore(address + (word ^ word_xor), XeEndianSwap32(words[word], word_endian));
   }
+}
+void XeNativeResolveStoreMemory(uvec2 words) {
+  XeNativeResolveStoreMemory(uvec4(words, 0u, 0u));
 }
 bool XeNativeResolveWritesMemory() {
   return (xe_native_resolve_flags & 8u) != 0u;
@@ -7917,6 +8983,38 @@ bool XeNativeResolveWritesMemory() {
 ivec2 XeNativeResolveSourceCoord() {
   return ivec2(gl_FragCoord.xy) + xe_native_resolve_source_offset;
 }
+ivec2 XeNativeResolveSampleCoord(ivec2 texel, uint sample_index) {
+  ivec2 scale = ivec2(xe_native_resolve_scale & 255u,
+                       (xe_native_resolve_scale >> 8u) & 255u);
+  if ((xe_native_resolve_source_layout & 4u) != 0u) {
+    uint samples = xe_native_resolve_source_layout & 3u;
+    ivec2 grid = ivec2(samples == 2u ? 2 : 1, samples != 0u ? 2 : 1);
+    ivec2 offset = ivec2(samples == 2u ? int(sample_index >> 1u) : 0,
+                          samples != 0u ? int(sample_index & 1u) : 0);
+    texel = ((texel / scale) * grid + offset) * scale + texel % scale;
+  }
+  if ((xe_native_resolve_source_layout & 0x80000000u) != 0u) {
+    uint samples = (xe_native_resolve_source_layout >> 4u) & 3u;
+    uint source_pitch = (xe_native_resolve_source_layout >> 8u) & 65535u;
+    uint tile_width = 80u >> (((xe_native_resolve_source_layout >> 6u) & 1u) + uint(samples == 2u));
+    uint tile_height = 16u >> uint(samples != 0u);
+    uvec2 pixel = uvec2(texel / scale);
+    uint tile = ((pixel.y / tile_height) * source_pitch + pixel.x / tile_width) & 2047u;
+    texel = ivec2(uvec2(tile % source_pitch, tile / source_pitch) * uvec2(tile_width, tile_height)
+                    + pixel % uvec2(tile_width, tile_height)) * scale + texel % scale;
+  }
+  return texel;
+}
+#if XE_NATIVE_RESOLVE_MSAA
+  #define XE_NATIVE_TEXTURE texture2DMS
+  #define XE_NATIVE_UTEXTURE utexture2DMS
+  #define XE_NATIVE_FETCH(s,c,i) texelFetch(s, XeNativeResolveSampleCoord(c,i), \
+      int((xe_native_resolve_sample_map >> ((i) * 2u)) & 3u))
+#else
+  #define XE_NATIVE_TEXTURE texture2D
+  #define XE_NATIVE_UTEXTURE utexture2D
+  #define XE_NATIVE_FETCH(s,c,i) texelFetch(s, XeNativeResolveSampleCoord(c,i), 0)
+#endif
 // Red / blue swap requested by the resolve, 8_8_8_8 and 2_10_10_10 only.
 uint XeNativeResolveSwap(uint bits) {
   if ((xe_native_resolve_flags & 1u) == 0u) {
@@ -7925,14 +9023,147 @@ uint XeNativeResolveSwap(uint bits) {
   if (xe_native_resolve_packing == 0u) {
     return (bits & 0xFF00FF00u) | ((bits & 0xFFu) << 16u) | ((bits >> 16u) & 0xFFu);
   }
-  return (bits & 0xC00FFC00u) | ((bits & 0x3FFu) << 20u) | ((bits >> 20u) & 0x3FFu);
+  return xe_native_resolve_packing == 1u
+      ? (bits & 0xC00FFC00u) | ((bits & 0x3FFu) << 20u) | ((bits >> 20u) & 0x3FFu)
+      : bits;
+}
+)";
+
+constexpr char kNativeResolveColorConversionFunctions[] = R"(
+vec4 XeNativeResolveRead(ivec2 source_coord, uint sample_index);
+bool XeNativeResolveConvertsColor() {
+  return xe_native_resolve_packing >= 6u || xe_native_resolve_exp_bias != 1.0 || xe_native_resolve_sample_select >= 4u ||
+         (xe_native_resolve_flags & 16384u) != 0u;
+}
+uint XeNativeEncode7e3(float value) {
+  uint f = floatBitsToUint(clamp(value, 0.0, 31.875));
+  uint biased = f < 0x3E800000u ? ((f & 0x7FFFFFu) | 0x800000u) >> min(125u - (f >> 23u), 24u)
+                               : f + 0xC2000000u;
+  return ((biased + 0x7FFFu + ((biased >> 16u) & 1u)) >> 16u) & 1023u;
+}
+float XeNativeDecode7e3(uint value) {
+  uint mantissa = value & 127u, exponent = value >> 7u;
+  if (value == 0u) return 0.0;
+  if (exponent == 0u) {
+    uint msb = uint(findMSB(mantissa));
+    return uintBitsToFloat(((msb + 118u) << 23u) | ((mantissa << (23u - msb)) & 0x7FFFFFu));
+  }
+  return uintBitsToFloat(((exponent + 124u) << 23u) | (mantissa << 16u));
+}
+uint XeNativeGammaByte(float value) {
+  float scale = value >= 128.0/1023.0 ? (value >= 512.0/1023.0 ? 1023.0/8.0 : 1023.0/4.0)
+                                     : (value >= 64.0/1023.0 ? 1023.0/2.0 : 1023.0);
+  uint offset = value >= 128.0/1023.0 ? (value >= 512.0/1023.0 ? 128u : 64u)
+                                     : (value >= 64.0/1023.0 ? 32u : 0u);
+  return uint(value * scale) + offset;
+}
+uvec4 XeNativeResolveConvert(ivec2 source_coord) {
+  uint selection = xe_native_resolve_sample_select;
+  uint first_sample = selection < 4u ? selection : selection == 5u ? 2u : 0u;
+  precise vec4 color = XeNativeResolveRead(source_coord, first_sample);
+  precise float factor = xe_native_resolve_exp_bias;
+  if (selection >= 4u) {
+    color += XeNativeResolveRead(source_coord, first_sample + 1u);
+    factor *= 0.5;
+    if (selection == 6u) {
+      color += XeNativeResolveRead(source_coord, 2u);
+      color += XeNativeResolveRead(source_coord, 3u);
+      factor *= 0.5;
+    }
+  }
+  color *= factor;
+  uint format = xe_native_resolve_destination_packing;
+  if ((xe_native_resolve_flags & 1u) != 0u) {
+    if (format >= 10u && format <= 12u) {
+      bool wide = (xe_native_resolve_flags & 8192u) != 0u;
+      uint source = xe_native_resolve_packing;
+      if (wide && (source == 3u || source == 5u)) color.r = color.g;
+      else if (wide || (source != 2u && source != 3u && source != 4u && source != 5u && source != 8u))
+        color.r = color.b;
+    } else color = color.bgra;
+  }
+  if (format <= 1u) {
+    uvec4 c = uvec4(clamp(color, 0.0, 1.0) *
+        (format == 1u ? vec4(1023.0,1023.0,1023.0,3.0) : vec4(255.0)) + 0.5);
+    return format == 1u ? uvec4(c.r | (c.g << 10u) | (c.b << 20u) | (c.a << 30u), 0u, 0u, 0u)
+                        : uvec4(c.r | (c.g << 8u) | (c.b << 16u) | (c.a << 24u), 0u, 0u, 0u);
+  }
+  if (format < 4u) return uvec4(packHalf2x16(color.rg), packHalf2x16(color.ba), 0u, 0u);
+  if (format < 6u) return uvec4(floatBitsToUint(color.rg), 0u, 0u);
+  if (format <= 7u) {
+    uvec4 c = uvec4(clamp(color, 0.0, 1.0) * (format == 6u ? vec4(2047,2047,1023,0) : vec4(1023,2047,2047,0)) + 0.5);
+    return uvec4(c.r | (c.g << (format == 6u ? 11u : 10u)) | (c.b << (format == 6u ? 22u : 21u)), 0u, 0u, 0u);
+  }
+  if (format == 19u) return uvec4(packHalf2x16(vec2(color.r, 0.0)) & 65535u, 0u, 0u, 0u);
+  if (format == 20u) return floatBitsToUint(color);
+  vec4 maximum = format <= 9u || format == 18u ? vec4(65535.0)
+      : format <= 13u ? vec4(255.0) : format == 14u ? vec4(31,31,31,1)
+      : format == 15u ? vec4(31,63,31,0) : format == 16u ? vec4(31,31,63,0) : vec4(15.0);
+  uvec4 c = uvec4(clamp(color, 0.0, 1.0) * maximum + 0.5);
+  if (format <= 9u) return uvec4(c.r | (c.g << 16u), c.b | (c.a << 16u), 0u, 0u);
+  if (format <= 12u) return uvec4(c.r, 0u, 0u, 0u);
+  if (format == 13u) return uvec4(c.r | (c.g << 8u), 0u, 0u, 0u);
+  if (format == 14u) return uvec4(c.r | (c.g << 5u) | (c.b << 10u) | (c.a << 15u), 0u, 0u, 0u);
+  if (format == 15u) return uvec4(c.r | (c.g << 5u) | (c.b << 11u), 0u, 0u, 0u);
+  if (format == 16u) return uvec4(c.r | (c.g << 5u) | (c.b << 10u), 0u, 0u, 0u);
+  if (format == 17u) return uvec4(c.r | (c.g << 4u) | (c.b << 8u) | (c.a << 12u), 0u, 0u, 0u);
+  return uvec4(c.r, 0u, 0u, 0u);
 }
 )";
 
 constexpr char kNativeResolveColorFloatBody[] = R"(
-layout(set = 0, binding = 0) uniform texture2D xe_native_resolve_source;
-uvec2 XeNativeResolvePack(ivec2 source_coord) {
-  vec4 color = texelFetch(xe_native_resolve_source, source_coord, 0);
+layout(set = 0, binding = 0) uniform XE_NATIVE_TEXTURE xe_native_resolve_source;
+vec4 XeNativeResolveRead(ivec2 source_coord, uint sample_index) {
+  vec4 color = XE_NATIVE_FETCH(xe_native_resolve_source, source_coord, sample_index);
+  if (xe_native_resolve_packing == 6u) {
+    precise vec4 decoded = vec4(uvec4(XeNativeGammaByte(color.r), XeNativeGammaByte(color.g),
+        XeNativeGammaByte(color.b), uint(color.a * 255.0 + 0.5))) * (1.0/255.0);
+    return decoded;
+  }
+  if (xe_native_resolve_packing == 7u)
+    return vec4(XeNativeDecode7e3(XeNativeEncode7e3(color.r)), XeNativeDecode7e3(XeNativeEncode7e3(color.g)),
+                XeNativeDecode7e3(XeNativeEncode7e3(color.b)), float(uint(clamp(color.a, 0.0, 1.0) * 3.0 + 0.5)) * (1.0/3.0));
+  if (xe_native_resolve_packing == 8u) {
+    precise vec4 quantized = roundEven(color * 32767.0);
+    precise vec4 scaled = quantized * (32.0/32767.0);
+    vec4 decoded = max(vec4(-1.0), scaled);
+    if ((xe_native_resolve_flags & 8192u) == 0u) decoded.zw = vec2(0.0);
+    return decoded;
+  }
+  if (xe_native_resolve_packing <= 1u) {
+    vec4 maximum = xe_native_resolve_packing == 1u ? vec4(1023.0,1023.0,1023.0,3.0) : vec4(255.0);
+    precise vec4 quantized = vec4(uvec4(color * maximum + 0.5));
+    precise vec4 decoded = quantized * (xe_native_resolve_packing == 1u
+        ? vec4(1.0/1023.0,1.0/1023.0,1.0/1023.0,1.0/3.0) : vec4(1.0/255.0));
+    return decoded;
+  }
+  if (xe_native_resolve_packing == 2u) {
+    color = vec4(unpackHalf2x16(packHalf2x16(color.rg)), unpackHalf2x16(packHalf2x16(color.ba)));
+  }
+  bool wide = (xe_native_resolve_flags & 8192u) != 0u;
+  if (xe_native_resolve_packing == 3u || !wide) color.zw = vec2(0.0);
+  if (xe_native_resolve_packing == 3u && !wide) color.y = 0.0;
+  return color;
+}
+uvec4 XeNativeResolvePack(ivec2 source_coord) {
+  if (XeNativeResolveConvertsColor()) return XeNativeResolveConvert(source_coord);
+  vec4 color = XE_NATIVE_FETCH(xe_native_resolve_source, source_coord, xe_native_resolve_sample_select);
+  bool biased = xe_native_resolve_exp_bias != 1.0;
+  if (biased) {
+    if (xe_native_resolve_packing == 0u) {
+      precise vec4 quantized = vec4(uvec4(color * 255.0 + 0.5));
+      color = quantized * (1.0 / 255.0);
+    } else if (xe_native_resolve_packing == 1u) {
+      precise vec4 quantized = vec4(uvec4(color * vec4(1023.0,1023.0,1023.0,3.0) + 0.5));
+      color = quantized * vec4(1.0/1023.0,1.0/1023.0,1.0/1023.0,1.0/3.0);
+    } else {
+      if (xe_native_resolve_packing == 3u || (xe_native_resolve_flags & 8192u) == 0u)
+        color.zw = vec2(0.0);
+      if ((xe_native_resolve_flags & 1u) != 0u) color = color.bgra;
+    }
+    color *= xe_native_resolve_exp_bias;
+    if (xe_native_resolve_packing <= 1u) color = clamp(color, 0.0, 1.0);
+  }
   uvec2 bits;
   if (xe_native_resolve_packing == 0u) {
     uvec4 c = uvec4(color * 255.0 + 0.5);
@@ -7946,13 +9177,16 @@ uvec2 XeNativeResolvePack(ivec2 source_coord) {
   } else {
     bits = floatBitsToUint(color.rg);
   }
+  if (!biased && xe_native_resolve_packing == 2u &&
+      (xe_native_resolve_flags & 8193u) == 8193u)
+    bits = (bits & 0xFFFF0000u) | (bits.yx & 0xFFFFu);
   bits.x = XeNativeResolveSwap(bits.x);
-  return bits;
+  return uvec4(bits, 0u, 0u);
 }
 void main() {
   ivec2 source_coord = XeNativeResolveSourceCoord();
-  uvec2 bits = XeNativeResolvePack(source_coord);
-  xe_native_resolve_output = uvec4(bits, 0u, 0u);
+  uvec4 bits = XeNativeResolvePack(source_coord);
+  xe_native_resolve_output = bits;
   if (XeNativeResolveWritesMemory()) {
     XeNativeResolveStoreMemory(bits);
   }
@@ -7964,7 +9198,7 @@ void main() {
 // view would get (the values are exact for the format, so conversion back to
 // it is lossless). The memory gets the same bits as kColorFloat writes.
 constexpr char kNativeResolveColorUnormBody[] = R"(
-layout(set = 0, binding = 0) uniform texture2D xe_native_resolve_source;
+layout(set = 0, binding = 0) uniform XE_NATIVE_TEXTURE xe_native_resolve_source;
 uvec2 XeNativeResolvePack(vec4 color) {
   uvec2 bits;
   if (xe_native_resolve_packing == 0u) {
@@ -7980,8 +9214,12 @@ uvec2 XeNativeResolvePack(vec4 color) {
 }
 void main() {
   ivec2 source_coord = XeNativeResolveSourceCoord();
-  vec4 color = texelFetch(xe_native_resolve_source, source_coord, 0);
-  xe_native_resolve_output_float = (xe_native_resolve_flags & 1u) != 0u ? color.bgra : color;
+  vec4 color = XE_NATIVE_FETCH(xe_native_resolve_source, source_coord, xe_native_resolve_sample_select);
+  // A preceding image copy may store the texture in the source's channel
+  // order. Preserve that order for partial draws, independently of memory.
+  bool texture_swap = ((xe_native_resolve_flags & 1u) != 0u) !=
+                      ((xe_native_resolve_flags & 512u) != 0u);
+  xe_native_resolve_output_float = texture_swap ? color.bgra : color;
   if (XeNativeResolveWritesMemory()) {
     XeNativeResolveStoreMemory(XeNativeResolvePack(color));
   }
@@ -7990,17 +9228,47 @@ void main() {
 
 // Ownership transfer views of float render targets are integer to keep NaNs.
 constexpr char kNativeResolveColorUintBody[] = R"(
-layout(set = 0, binding = 0) uniform utexture2D xe_native_resolve_source;
-uvec2 XeNativeResolvePack(ivec2 source_coord) {
-  uvec4 u = texelFetch(xe_native_resolve_source, source_coord, 0);
+layout(set = 0, binding = 0) uniform XE_NATIVE_UTEXTURE xe_native_resolve_source;
+vec4 XeNativeResolveRead(ivec2 source_coord, uint sample_index) {
+  uvec4 u = XE_NATIVE_FETCH(xe_native_resolve_source, source_coord, sample_index);
+  if (xe_native_resolve_packing == 8u) {
+    precise vec4 scaled = vec4(ivec4(u << 16u) >> 16) * (32.0/32767.0);
+    vec4 decoded = max(vec4(-1.0), scaled);
+    if ((xe_native_resolve_flags & 8192u) == 0u) decoded.zw = vec2(0.0);
+    return decoded;
+  }
+  vec4 color = xe_native_resolve_packing == 4u
+      ? vec4(unpackHalf2x16(u.x | (u.y << 16u)), unpackHalf2x16(u.z | (u.w << 16u)))
+      : uintBitsToFloat(u);
+  bool wide = (xe_native_resolve_flags & 8192u) != 0u;
+  if (xe_native_resolve_packing != 4u || !wide) color.zw = vec2(0.0);
+  if (xe_native_resolve_packing == 5u && !wide) color.y = 0.0;
+  return color;
+}
+uvec4 XeNativeResolvePack(ivec2 source_coord) {
+  if (XeNativeResolveConvertsColor()) return XeNativeResolveConvert(source_coord);
+  uvec4 u = XE_NATIVE_FETCH(xe_native_resolve_source, source_coord, xe_native_resolve_sample_select);
+  bool wide = (xe_native_resolve_flags & 8192u) != 0u;
+  if (xe_native_resolve_exp_bias != 1.0) {
+    vec4 color = xe_native_resolve_packing == 4u
+        ? vec4(unpackHalf2x16(u.x | (u.y << 16u)), unpackHalf2x16(u.z | (u.w << 16u)))
+        : uintBitsToFloat(u);
+    if (xe_native_resolve_packing != 4u || !wide) color.zw = vec2(0.0);
+    if (xe_native_resolve_packing == 5u && !wide) color.y = 0.0;
+    color *= xe_native_resolve_exp_bias;
+    if ((xe_native_resolve_flags & 1u) != 0u) color = color.bgra;
+    return xe_native_resolve_packing == 4u
+        ? uvec4(packHalf2x16(color.rg), packHalf2x16(color.ba), 0u, 0u) : uvec4(floatBitsToUint(color.rg), 0u, 0u);
+  }
+  if (xe_native_resolve_packing == 4u && wide && (xe_native_resolve_flags & 1u) != 0u)
+    u = u.bgra;
   return xe_native_resolve_packing == 4u
-             ? uvec2((u.x & 0xFFFFu) | (u.y << 16u), (u.z & 0xFFFFu) | (u.w << 16u))
-             : u.xy;
+      ? uvec4((u.x & 0xFFFFu) | (u.y << 16u), (u.z & 0xFFFFu) | (u.w << 16u), 0u, 0u) : uvec4(u.xy, 0u, 0u);
 }
 void main() {
   ivec2 source_coord = XeNativeResolveSourceCoord();
-  uvec2 bits = XeNativeResolvePack(source_coord);
-  xe_native_resolve_output = uvec4(bits, 0u, 0u);
+  uvec4 bits = XeNativeResolvePack(source_coord);
+  xe_native_resolve_output = bits;
   if (XeNativeResolveWritesMemory()) {
     XeNativeResolveStoreMemory(bits);
   }
@@ -8011,8 +9279,8 @@ void main() {
 // depth remapped from the guest [0, 2) to [0, 1), or unorm24), followed by
 // loading the resolved k_24_8_FLOAT or k_24_8 texture into R32_SFLOAT.
 constexpr char kNativeResolveDepthBody[] = R"(
-layout(set = 0, binding = 0) uniform texture2D xe_native_resolve_source;
-layout(set = 0, binding = 1) uniform utexture2D xe_native_resolve_stencil;
+layout(set = 0, binding = 0) uniform XE_NATIVE_TEXTURE xe_native_resolve_source;
+layout(set = 0, binding = 1) uniform XE_NATIVE_UTEXTURE xe_native_resolve_stencil;
 uint XeHostDepthTo20e4(uint f32, bool round_to_nearest_even) {
   uint denormal = ((f32 & 0x7FFFFFu) | 0x800000u) >> min(112u - (f32 >> 23u), 24u);
   uint biased = f32 < 0x38000000u ? denormal : f32 - (111u << 23u);
@@ -8035,14 +9303,14 @@ float XeFloat20e4To32(uint f24) {
   return uintBitsToFloat(((exponent + 112u) << 23u) | (mantissa << 3u));
 }
 uint XeNativeResolveDepth24(ivec2 source_coord) {
-  float depth = texelFetch(xe_native_resolve_source, source_coord, 0).r;
+  float depth = XE_NATIVE_FETCH(xe_native_resolve_source, source_coord, xe_native_resolve_sample_select).r;
   if ((xe_native_resolve_flags & 2u) != 0u) {
     return XeHostDepthTo20e4(floatBitsToUint(depth), (xe_native_resolve_flags & 4u) != 0u);
   }
   return uint(roundEven(depth * 16777215.0));
 }
 uvec2 XeNativeResolveMemoryWords(ivec2 source_coord, uint depth24) {
-  uint stencil = texelFetch(xe_native_resolve_stencil, source_coord, 0).r & 0xFFu;
+  uint stencil = XE_NATIVE_FETCH(xe_native_resolve_stencil, source_coord, xe_native_resolve_sample_select).r & 0xFFu;
   return uvec2((depth24 << 8u) | stencil, 0u);
 }
 #if XE_NATIVE_RESOLVE_STENCIL_CAPTURE
@@ -8052,7 +9320,7 @@ uvec2 XeNativeResolveMemoryWords(ivec2 source_coord, uint depth24) {
 // coordinates on the hardware (not required by Vulkan, so checked here, and
 // verified with native_resolve_debug_verify_stencil_capture).
 void XeNativeResolveCaptureStencil(ivec2 source_coord) {
-  uint stencil = texelFetch(xe_native_resolve_stencil, source_coord, 0).r & 0xFFu;
+  uint stencil = XE_NATIVE_FETCH(xe_native_resolve_stencil, source_coord, xe_native_resolve_sample_select).r & 0xFFu;
   uint quad_stencil = subgroupQuadBroadcast(stencil, 0u) |
                       (subgroupQuadBroadcast(stencil, 1u) << 8u) |
                       (subgroupQuadBroadcast(stencil, 2u) << 16u) |
@@ -8147,8 +9415,11 @@ void main() {
   }
   ivec2 texel = ivec2(xe_writeback_origin + position);
   vec4 color = texelFetch(xe_writeback_source, texel, 0);
+  if ((xe_writeback_depth_flags & 4u) != 0u) {
+    color = color.bgra;
+  }
   uint bits;
-  if (xe_writeback_depth_flags == 0u) {
+  if ((xe_writeback_depth_flags & 1u) == 0u) {
     uvec4 c = uvec4(color * 255.0 + 0.5);
     bits = c.r | (c.g << 8u) | (c.b << 16u) | (c.a << 24u);
   } else {
@@ -8286,12 +9557,9 @@ bool VulkanRenderTargetCache::InitializeNativeResolve(uint32_t shared_memory_bin
   };
   native_resolve_vertex_shader_ =
       compile(VK_SHADER_STAGE_VERTEX_BIT, kNativeResolveVertexShaderSource);
-  const char* const fragment_bodies[size_t(NativeResolveShader::kCount)] = {
-      kNativeResolveColorFloatBody,
-      kNativeResolveColorUintBody,
-      kNativeResolveDepthBody,
-      kNativeResolveColorUnormBody,
-      kNativeResolveDepthBody,
+  const char* const fragment_bodies[size_t(NativeResolveShader::kColorFloatMS)] = {
+      kNativeResolveColorFloatBody, kNativeResolveColorUintBody, kNativeResolveDepthBody,
+      kNativeResolveColorUnormBody, kNativeResolveDepthBody,
   };
   uint32_t shared_memory_binding_count_log2 = 0;
   rex::bit_scan_forward(std::max(shared_memory_binding_count, uint32_t(1)),
@@ -8301,18 +9569,23 @@ bool VulkanRenderTargetCache::InitializeNativeResolve(uint32_t shared_memory_bin
                   shared_memory_binding_count_log2);
   bool shaders_created = native_resolve_vertex_shader_ != VK_NULL_HANDLE;
   for (size_t i = 0; i < size_t(NativeResolveShader::kCount); ++i) {
-    std::string fragment_source = std::string(kNativeResolveFragmentShaderHeader) +
-                                  kNativeResolveAddressingFunctions +
-                                  kNativeResolveFragmentShaderFunctions + fragment_bodies[i];
-    const char* float_output_define = (i == size_t(NativeResolveShader::kColorUnorm) ||
-                                       i == size_t(NativeResolveShader::kDepthFloat))
+    size_t base = size_t(GetSingleSampleNativeResolveShader(NativeResolveShader(i)));
+    std::string variant_prefix =
+        fragment_prefix + fmt::format("#define XE_NATIVE_RESOLVE_MSAA {}\n",
+                                      i >= size_t(NativeResolveShader::kColorFloatMS) ? 1 : 0);
+    std::string fragment_source =
+        std::string(kNativeResolveFragmentShaderHeader) + kNativeResolveAddressingFunctions +
+        kNativeResolveFragmentShaderFunctions +
+        (base <= 1 ? kNativeResolveColorConversionFunctions : "") + fragment_bodies[base];
+    const char* float_output_define = (base == size_t(NativeResolveShader::kColorUnorm) ||
+                                       base == size_t(NativeResolveShader::kDepthFloat))
                                           ? "#define XE_NATIVE_RESOLVE_FLOAT_OUTPUT 1\n"
                                           : "";
     if (IsNativeResolveDepthShader(NativeResolveShader(i)) &&
         native_resolve_quad_stencil_capture_) {
       native_resolve_fragment_shaders_[i] =
           compile(VK_SHADER_STAGE_FRAGMENT_BIT,
-                  fragment_prefix +
+                  variant_prefix +
                       "#extension GL_KHR_shader_subgroup_basic : require\n"
                       "#extension GL_KHR_shader_subgroup_quad : require\n"
                       "#define XE_NATIVE_RESOLVE_STENCIL_CAPTURE 1\n" +
@@ -8325,9 +9598,8 @@ bool VulkanRenderTargetCache::InitializeNativeResolve(uint32_t shared_memory_bin
       }
     }
     if (native_resolve_fragment_shaders_[i] == VK_NULL_HANDLE) {
-      native_resolve_fragment_shaders_[i] =
-          compile(VK_SHADER_STAGE_FRAGMENT_BIT, fragment_prefix + float_output_define +
-                                                    fragment_source);
+      native_resolve_fragment_shaders_[i] = compile(
+          VK_SHADER_STAGE_FRAGMENT_BIT, variant_prefix + float_output_define + fragment_source);
     }
     shaders_created &= native_resolve_fragment_shaders_[i] != VK_NULL_HANDLE;
   }
@@ -8854,6 +10126,8 @@ void VulkanRenderTargetCache::DropPendingScaledResolveMemory(
 
 void VulkanRenderTargetCache::WriteBackPendingScaledResolveMemory(
     const PendingScaledResolveMemory& pending_resolve) {
+  // The texture must hold the data first.
+  FlushPendingCopyFreeResolve();
   VulkanTextureCache& texture_cache = *pending_scaled_resolve_texture_cache_;
   bool written = false;
   // Holds the capture filled for a uniform stencil, released with the rest.
@@ -8894,10 +10168,31 @@ void VulkanRenderTargetCache::WriteBackPendingScaledResolveMemory(
     const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
     const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
     const VkDevice device = vulkan_device->device();
-    uint32_t bytes_per_block_log2 =
-        (pending.memory_flags & kNativeResolveFlagMemory64bpp) ? 3 : 2;
+    uint32_t bytes_per_block_log2 = GetNativeResolveMemorySizeLog2(pending.memory_flags);
     uint32_t dest_range_unscaled =
         pending.extent_start + pending.extent_length - pending.dest_base;
+    uint64_t scale_area = uint64_t(draw_resolution_scale_x()) * draw_resolution_scale_y();
+    VkDeviceSize compact_size = VkDeviceSize(dest_range_unscaled) * scale_area;
+    NativeResolveBuffer* compact = nullptr;
+    bool gpu_owned = pending.shared_memory != nullptr;
+    if (gpu_owned) {
+      uint32_t page_size = uint32_t(rex::memory::page_size());
+      uint32_t end = pending.extent_start + pending.extent_length;
+      for (uint32_t cursor = pending.extent_start; cursor < end;) {
+        uint32_t next = std::min(end, (cursor & ~(page_size - 1)) + page_size);
+        if (!pending.shared_memory->IsRangeGpuWritten(cursor, next - cursor)) {
+          gpu_owned = false;
+          break;
+        }
+        cursor = next;
+      }
+    }
+    if (REXCVAR_GET(native_resolve_buffers) && REXCVAR_GET(native_resolve_buffer_reads) &&
+        REXCVAR_GET(native_resolve_buffer_lazy_memory) && gpu_owned &&
+        (pending.padding_source || pending.padding_fresh) &&
+        compact_size <= vulkan_device->properties().maxStorageBufferRange) {
+      compact = AcquireNativeResolveBuffer(compact_size);
+    }
     uint64_t dest_base_scaled, dest_range_scaled, dest_use_start_scaled, dest_use_length_scaled;
     VkDescriptorSet memory_descriptor_set = VK_NULL_HANDLE;
     if (texture_cache.GetScaledResolveRange(pending.dest_base, dest_range_unscaled,
@@ -8906,8 +10201,8 @@ void VulkanRenderTargetCache::WriteBackPendingScaledResolveMemory(
         texture_cache.GetScaledResolveRange(pending.extent_start, pending.extent_length,
                                             bytes_per_block_log2, dest_use_start_scaled,
                                             dest_use_length_scaled) &&
-        texture_cache.CommitScaledResolveRange(pending.dest_base, dest_range_unscaled,
-                                               bytes_per_block_log2)) {
+        (compact || texture_cache.CommitScaledResolveRange(pending.dest_base, dest_range_unscaled,
+                                                           bytes_per_block_log2))) {
       memory_descriptor_set = command_processor_.AllocateSingleTransientDescriptor(
           VulkanCommandProcessor::SingleTransientDescriptorLayout::kStorageBufferCompute);
     }
@@ -8942,8 +10237,8 @@ void VulkanRenderTargetCache::WriteBackPendingScaledResolveMemory(
       source_image_info.imageView = source_view;
       source_image_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
       VkDescriptorBufferInfo memory_buffer_info;
-      memory_buffer_info.buffer = texture_cache.scaled_resolve_buffer();
-      memory_buffer_info.offset = dest_base_scaled;
+      memory_buffer_info.buffer = compact ? compact->buffer : texture_cache.scaled_resolve_buffer();
+      memory_buffer_info.offset = compact ? 0 : dest_base_scaled;
       memory_buffer_info.range = dest_range_scaled;
       VkDescriptorBufferInfo stencil_buffer_info, stencil_verify_buffer_info;
       if (pending.is_depth) {
@@ -8984,7 +10279,34 @@ void VulkanRenderTargetCache::WriteBackPendingScaledResolveMemory(
       writes[3].pBufferInfo = &stencil_verify_buffer_info;
       dfn.vkUpdateDescriptorSets(device, pending.is_depth ? 4 : 2, writes, 0, nullptr);
 
-      texture_cache.UseScaledResolveBufferForWrite(dest_use_start_scaled, dest_use_length_scaled);
+      if (compact) {
+        VkDeviceSize offset = VkDeviceSize(pending.extent_start - pending.dest_base) * scale_area;
+        VkDeviceSize length = VkDeviceSize(pending.extent_length) * scale_area;
+        if (pending.padding_source) {
+          NativeResolveBuffer& padding = *pending.padding_source;
+          VkDeviceSize source_offset =
+              VkDeviceSize(pending.extent_start - padding.base) * scale_area;
+          padding.last_submission = command_processor_.GetCurrentSubmission();
+          command_processor_.PushBufferMemoryBarrier(
+              padding.buffer, source_offset, length, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
+              VK_ACCESS_TRANSFER_READ_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
+          command_processor_.SubmitBarriers(true);
+          VkBufferCopy region = {source_offset, offset, length};
+          command_processor_.deferred_command_buffer().CmdVkCopyBuffer(padding.buffer,
+                                                                       compact->buffer, 1, &region);
+        } else {
+          command_processor_.SubmitBarriers(true);
+          command_processor_.deferred_command_buffer().CmdVkFillBuffer(compact->buffer, offset,
+                                                                       length, 0);
+        }
+        command_processor_.PushBufferMemoryBarrier(
+            compact->buffer, offset, length, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_ACCESS_SHADER_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
+      } else {
+        texture_cache.UseScaledResolveBufferForWrite(dest_use_start_scaled, dest_use_length_scaled);
+      }
       command_processor_.EndRenderPass();
       command_processor_.SubmitBarriers(true);
       DeferredCommandBuffer& command_buffer = command_processor_.deferred_command_buffer();
@@ -9015,6 +10337,10 @@ void VulkanRenderTargetCache::WriteBackPendingScaledResolveMemory(
       constants.resolution_scale = scale_x | (scale_y << 8) | (scale_x_log2 << 16) |
                                    (scale_y_log2 << 20) | (powers_of_two ? (1u << 31) : 0u);
       constants.depth_flags = unorm ? pending.unorm_packing : pending.flags;
+      if (unorm && texture_cache.IsTextureContentRedBlueSwapped(pending.texture)) {
+        // An image taken over from a render target, in its order.
+        constants.depth_flags |= 4;
+      }
       if (pending.stencil_capture_quads) {
         constants.depth_flags |= 256;
       }
@@ -9024,6 +10350,46 @@ void VulkanRenderTargetCache::WriteBackPendingScaledResolveMemory(
       command_buffer.CmdVkPushConstants(pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                         sizeof(constants), &constants);
       command_buffer.CmdVkDispatch((constants.size_x + 7) / 8, (constants.size_y + 7) / 8, 1);
+      if (compact) {
+        auto global_lock = native_resolve_buffers_critical_region_.Acquire();
+        compact->base = pending.dest_base;
+        compact->extent_start = pending.extent_start;
+        compact->extent_length = pending.extent_length;
+        compact->scaled = true;
+        compact->shared_memory = pending.shared_memory;
+        compact->texture_cache = &texture_cache;
+        compact->shared = multi_extent_resolve_bases_.count(pending.dest_base) != 0;
+        compact->padding_fresh = pending.padding_fresh && !compact->shared;
+        compact->resolve_base = pending.dest_base;
+        compact->resolve_pitch = pending.dest_pitch_texels;
+        compact->resolve_flags = pending.memory_flags;
+        compact->x0 = pending.x0;
+        compact->y0 = pending.y0;
+        compact->x1 = pending.x1;
+        compact->y1 = pending.y1;
+        compact->pending_memory = true;
+        // A CPU write can happen while the dispatch is being recorded. Such
+        // a mixed version is kept only for page-aware writeback, never exposed
+        // as a complete native texture source.
+        uint32_t page_size = uint32_t(rex::memory::page_size());
+        uint32_t end = pending.extent_start + pending.extent_length;
+        for (uint32_t cursor = pending.extent_start; cursor < end;) {
+          uint32_t next = std::min(end, (cursor & ~(page_size - 1)) + page_size);
+          if (!pending.shared_memory->IsRangeGpuWritten(cursor, next - cursor)) {
+            gpu_owned = false;
+            break;
+          }
+          cursor = next;
+        }
+        if (gpu_owned) {
+          WatchNativeResolveBuffer(*compact);
+        }
+        static uint64_t materialized = 0;
+        if (++materialized <= 8 || !(materialized & 255)) {
+          REXGPU_INFO("[native-resolve-materialized] {} bytes at {:08X} ({})", compact_size,
+                      pending.extent_start, materialized);
+        }
+      }
       written = true;
     } else if (source_descriptor_index != SIZE_MAX) {
       descriptor_set_pool_sampled_image_->Free(source_descriptor_index);
@@ -9038,8 +10404,9 @@ void VulkanRenderTargetCache::WriteBackPendingScaledResolveMemory(
   DropPendingScaledResolveMemory(pending);
 }
 
-void VulkanRenderTargetCache::PrepareScaledResolveMemoryForResolve(uint32_t start,
-                                                                   uint32_t length) {
+void VulkanRenderTargetCache::PrepareScaledResolveMemoryForResolve(
+    uint32_t start, uint32_t length, const NativeResolvePlan* new_plan,
+    std::shared_ptr<NativeResolveBuffer>& padding_source, bool& padding_fresh) {
   uint64_t end = uint64_t(start) + length;
   for (size_t i = 0; i < pending_scaled_resolve_memory_.size();) {
     PendingScaledResolveMemory& pending = pending_scaled_resolve_memory_[i];
@@ -9048,8 +10415,31 @@ void VulkanRenderTargetCache::PrepareScaledResolveMemoryForResolve(uint32_t star
       ++i;
       continue;
     }
-    if (start <= pending.extent_start && end >= pending_end) {
-      // Replaced entirely by the new resolve.
+    bool replaces_pixels = new_plan && new_plan->dest_base == pending.dest_base &&
+                           new_plan->dest_pitch_texels == pending.dest_pitch_texels &&
+                           new_plan->memory_flags == pending.memory_flags &&
+                           new_plan->x0 <= pending.x0 && new_plan->y0 <= pending.y0 &&
+                           new_plan->x1 >= pending.x1 && new_plan->y1 >= pending.y1;
+    if (replaces_pixels && pending.padding_source) {
+      // The pinned preimage is immutable, but a later CPU write may have
+      // replaced one of its pages. Do not turn that old padding back into a
+      // complete native source when marking the new resolve as GPU-written.
+      uint32_t page_size = uint32_t(rex::memory::page_size());
+      for (uint32_t cursor = pending.extent_start; cursor < pending_end;) {
+        uint32_t next =
+            uint32_t(std::min(pending_end, uint64_t(cursor & ~(page_size - 1)) + page_size));
+        if (!pending.shared_memory->IsRangeGpuWritten(cursor, next - cursor)) {
+          replaces_pixels = false;
+          break;
+        }
+        cursor = next;
+      }
+    }
+    if (start == pending.extent_start && end == pending_end && replaces_pixels) {
+      // The new image replaces the old pixels, but its padding still has the
+      // same preimage. Retain that version without packing either image.
+      padding_source = pending.padding_source;
+      padding_fresh = pending.padding_fresh;
       DropPendingScaledResolveMemory(pending);
     } else {
       WriteBackPendingScaledResolveMemory(pending);
@@ -9079,14 +10469,303 @@ void VulkanRenderTargetCache::FlushAllPendingScaledResolveMemory() {
   pending_scaled_resolve_memory_.clear();
 }
 
+bool VulkanRenderTargetCache::CanResolveCopyFree(const NativeResolvePlan& plan,
+                                                 VulkanTextureCache& texture_cache) const {
+  if (!REXCVAR_GET(native_resolve_copy_free) || REXCVAR_GET(native_resolve_debug_reload) ||
+      plan.shader != NativeResolveShader::kColorUnorm || (plan.source_layout & 0x80000003u) ||
+      plan.target_count != 1 || !plan.targets[0].texture || plan.memory_only || !plan.source ||
+      plan.x0 || plan.y0) {
+    return false;
+  }
+  RenderTargetKey key = plan.source->key();
+  if (key.is_depth || key.msaa_samples != xenos::MsaaSamples::k1X || key.original_resolution) {
+    return false;
+  }
+  // The resolve copies the whole image into the whole texture.
+  uint32_t image_width = key.GetWidth() * GetRenderTargetScaleX(key);
+  uint32_t image_height =
+      plan.source->tile_rows() * xenos::kEdramTileHeightSamples * GetRenderTargetScaleY(key);
+  uint32_t texture_width, texture_height;
+  return texture_cache.GetCopyFreeResolveTargetExtent(plan.targets[0].texture, texture_width,
+                                                      texture_height) &&
+         texture_width == image_width && texture_height == image_height &&
+         plan.x1 * GetRenderTargetScaleX(key) == image_width &&
+         plan.y1 * GetRenderTargetScaleY(key) == image_height;
+}
+
+void VulkanRenderTargetCache::ProcessPendingCopyFreeResolve(
+    const Shader* vertex_shader, bool is_rasterization_done,
+    reg::RB_DEPTHCONTROL normalized_depth_control, uint32_t normalized_color_mask) {
+  if (!pending_copy_free_resolve_.active) {
+    return;
+  }
+  if (!command_processor_.submission_open()) {
+    // Commands recorded now would be dropped when the next submission opens
+    // and resets the command buffer. Whatever uses the texture next opens one
+    // and flushes this first.
+    return;
+  }
+  pending_copy_free_resolve_.active = false;
+  const NativeResolvePlan& plan = pending_copy_free_resolve_.plan;
+  VulkanTextureCache& texture_cache = *pending_copy_free_resolve_.texture_cache;
+  if (vertex_shader && is_rasterization_done &&
+      TryCopyFreeResolveExchange(plan, texture_cache, *vertex_shader, normalized_depth_control,
+                                 normalized_color_mask)) {
+    return;
+  }
+  if (RtDebugLogActive()) {
+    REXGPU_INFO("[rt-debug] held back resolve to {:08X} copied{}", plan.dest_base,
+                vertex_shader ? "" : " before another operation");
+  }
+  // The held back copy, with the render target still holding the data.
+  PerformNativeResolve(texture_cache, plan, false);
+}
+
+bool VulkanRenderTargetCache::TryCopyFreeResolveExchange(
+    const NativeResolvePlan& plan, VulkanTextureCache& texture_cache, const Shader& vertex_shader,
+    reg::RB_DEPTHCONTROL normalized_depth_control, uint32_t normalized_color_mask) {
+  VulkanRenderTarget& render_target = *plan.source;
+  RenderTargetKey key = render_target.key();
+  // The draw must write only this render target, through color slot 0 (what
+  // Update will bind, without any conflicts to resolve), and all of it.
+  if (normalized_depth_control.z_enable || normalized_depth_control.stencil_enable ||
+      (normalized_color_mask & 0b1111) != 0b1111 || (normalized_color_mask >> 4)) {
+    return false;
+  }
+  const RegisterFile& regs = register_file();
+  auto rb_surface_info = regs.Get<reg::RB_SURFACE_INFO>();
+  if (rb_surface_info.msaa_samples != key.msaa_samples ||
+      (rb_surface_info.surface_pitch + (xenos::kEdramTileWidthSamples - 1)) /
+              xenos::kEdramTileWidthSamples !=
+          key.pitch_tiles_at_32bpp) {
+    return false;
+  }
+  auto color_info = regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[0]);
+  // The resource format Update keys the render target with.
+  xenos::ColorRenderTargetFormat draw_format =
+      xenos::GetStorageColorFormat(color_info.color_format);
+  if (draw_format == xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA &&
+      !IsGammaFormatHostStorageSeparate()) {
+    draw_format = xenos::ColorRenderTargetFormat::k_8_8_8_8;
+  }
+  if (color_info.color_base != key.base_tiles || draw_format != key.GetColorFormat()) {
+    return false;
+  }
+  Transfer::Rectangle rectangle;
+  if (!(GetDrawOverwrittenRenderTargets(normalized_depth_control, normalized_color_mask,
+                                        vertex_shader, rectangle, nullptr, 0b10) &
+        0b10)) {
+    return false;
+  }
+  uint32_t scale_x = GetRenderTargetScaleX(key), scale_y = GetRenderTargetScaleY(key);
+  uint32_t image_width = key.GetWidth() * scale_x;
+  uint32_t image_height = render_target.tile_rows() * xenos::kEdramTileHeightSamples * scale_y;
+  if (rectangle.x_pixels || rectangle.y_pixels || rectangle.width_pixels * scale_x < image_width ||
+      rectangle.height_pixels * scale_y < image_height) {
+    return false;
+  }
+  void* texture = plan.targets[0].texture;
+  uint32_t texture_width, texture_height;
+  if (!texture_cache.GetCopyFreeResolveTargetExtent(texture, texture_width, texture_height) ||
+      texture_width != image_width || texture_height != image_height) {
+    return false;
+  }
+  // The texture's image only has the render target's format (no separate
+  // transfer view format).
+  if (GetColorOwnershipTransferVulkanFormat(key.GetColorFormat(), key.msaa_samples) !=
+      GetColorVulkanFormat(key.GetColorFormat())) {
+    return false;
+  }
+
+  // The render target's views of the texture's image, before anything changes.
+  VulkanRenderTarget::Image new_image;
+  VkExtent2D extent = {image_width, image_height};
+  if (!CreateRenderTargetImageViewsForKey(key, texture_cache.GetTextureImage(texture), extent,
+                                          new_image)) {
+    return false;
+  }
+  command_processor_.EndRenderPass();
+  // The texture takes the render target's image, with the data of the resolve
+  // (red and blue in the render target's order if the resolve swaps them).
+  VkImage image = render_target.image();
+  VkDeviceMemory memory = render_target.memory();
+  VkPipelineStageFlags stage_mask = render_target.current_stage_mask();
+  VkAccessFlags access_mask = render_target.current_access_mask();
+  VkImageLayout layout = render_target.current_layout();
+  texture_cache.ExchangeCopyFreeResolveTargetImage(
+      texture, image, memory, stage_mask, access_mask, layout,
+      (plan.flags & kNativeResolveFlagSwapRedBlue) != 0);
+  // The render target takes the texture's old image, which the draw overwrites.
+  new_image.image = image;
+  new_image.memory = memory;
+  new_image.tile_rows = render_target.tile_rows();
+  VulkanRenderTarget::Image old_image = render_target.ReplaceImage(new_image);
+  render_target.SetUsage(stage_mask, access_mask, layout);
+  // Only the views and the descriptor of the old image are the render
+  // target's to destroy now.
+  old_image.image = VK_NULL_HANDLE;
+  old_image.memory = VK_NULL_HANDLE;
+  RetiredRenderTargetImage& retired = retired_render_target_images_.emplace_back();
+  retired.submission = command_processor_.GetCurrentSubmission();
+  retired.is_depth = false;
+  retired.image = old_image;
+  RetireFramebuffersOfRenderTarget(key);
+  ++copy_free_resolve_count_;
+  if (copy_free_resolve_count_ <= 8 || !(copy_free_resolve_count_ & 4095)) {
+    REXGPU_INFO("[native-resolve-copy-free] {} resolves done by taking over render target images",
+                copy_free_resolve_count_);
+  }
+  if (REXCVAR_GET(native_resolve_copy_free_debug_writeback)) {
+    for (const PendingScaledResolveMemory& pending : pending_scaled_resolve_memory_) {
+      if (pending.texture == texture) {
+        uint32_t start = pending.extent_start, length = pending.extent_length;
+        FlushPendingScaledResolveMemory(start, length);
+        auto global_lock = native_resolve_buffers_critical_region_.Acquire();
+        NativeResolveBuffer* compact = FindNativeResolveBufferRange(start, length, true);
+        if (compact) {
+          // This invalidation requests a diagnostic texture reload, not a new
+          // memory write. Keep its identical compact version as the source.
+          compact->pending_memory = false;
+        }
+        texture_cache.MarkRangeAsResolved(start, length);
+        if (compact) {
+          compact->pending_memory = true;
+          WatchNativeResolveBuffer(*compact);
+        }
+        break;
+      }
+    }
+  }
+  if (RtDebugLogActive()) {
+    REXGPU_INFO("[rt-debug] resolve to {:08X} done by taking over the render target's image",
+                plan.dest_base);
+  }
+  return true;
+}
+
+void VulkanRenderTargetCache::RetireFramebuffersOfRenderTarget(RenderTargetKey key) {
+  uint64_t submission = command_processor_.GetCurrentSubmission();
+  for (auto it = framebuffers_.begin(); it != framebuffers_.end();) {
+    const FramebufferKey& framebuffer_key = it->first;
+    uint32_t used = framebuffer_key.render_pass_key.depth_and_color_used;
+    uint32_t bases[1 + xenos::kMaxColorRenderTargets] = {
+        framebuffer_key.depth_base_tiles, framebuffer_key.color_0_base_tiles,
+        framebuffer_key.color_1_base_tiles, framebuffer_key.color_2_base_tiles,
+        framebuffer_key.color_3_base_tiles};
+    bool uses = false;
+    if (framebuffer_key.pitch_tiles_at_32bpp == key.pitch_tiles_at_32bpp &&
+        bool(framebuffer_key.original_resolution) == bool(key.original_resolution)) {
+      for (uint32_t i = key.is_depth ? 0 : 1;
+           i < (key.is_depth ? 1 : 1 + xenos::kMaxColorRenderTargets); ++i) {
+        if ((used & (uint32_t(1) << i)) && bases[i] == key.base_tiles) {
+          uses = true;
+        }
+      }
+    }
+    if (uses) {
+      retired_framebuffers_.emplace_back(submission, it->second.framebuffer);
+      it = framebuffers_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  last_update_framebuffer_ = nullptr;
+}
+
+RenderTargetCache::RenderTarget* VulkanRenderTargetCache::PrepareNativeResolveAliasSurface(
+    const draw_util::ResolveInfo& resolve_info, uint32_t dump_base, uint32_t dump_row_length_used,
+    uint32_t dump_rows, uint32_t dump_pitch) {
+  if (!REXCVAR_GET(native_resolve_surface_aliases))
+    return nullptr;
+  NativeResolveOwnershipPlan plan;
+  if (!PlanNativeResolveOwnership(resolve_info, dump_base, dump_row_length_used, dump_rows,
+                                  dump_pitch, plan, true))
+    return nullptr;
+  const auto dest_key = plan.destination;
+  const bool depth = dest_key.is_depth;
+  uint32_t needed_rows = (plan.start + plan.length + dump_pitch - 1) / dump_pitch;
+  render_target_create_tile_rows_ = needed_rows;
+  auto* dest = static_cast<VulkanRenderTarget*>(GetOrCreateRenderTarget(dest_key));
+  render_target_create_tile_rows_ = 0;
+  if (!dest)
+    return nullptr;
+  EnsureRenderTargetTileRows(dest_key, needed_rows);
+  if (dest->tile_rows() < needed_rows)
+    return nullptr;
+  RenderPassKey pass_key;
+  pass_key.msaa_samples = dest_key.msaa_samples;
+  if (depth) {
+    pass_key.depth_and_color_used = 0b1;
+    pass_key.depth_format = dest_key.GetDepthFormat();
+  } else {
+    pass_key.depth_and_color_used = 0b10;
+    pass_key.color_0_view_format = dest_key.GetColorFormat();
+    pass_key.color_rts_use_transfer_formats = 1;
+  }
+  const RenderTarget* framebuffer_targets[1 + xenos::kMaxColorRenderTargets] = {};
+  framebuffer_targets[depth ? 0 : 1] = dest;
+  if (!GetHostRenderTargetsFramebuffer(pass_key, dest_key.pitch_tiles_at_32bpp,
+                                       framebuffer_targets))
+    return nullptr;
+  for (const auto& transfer : plan.transfers) {
+    const auto source_key = transfer.source->key();
+    TransferShaderKey shader_key;
+    shader_key.dest_msaa_samples = dest_key.msaa_samples;
+    shader_key.dest_resource_format = dest_key.resource_format;
+    shader_key.source_msaa_samples = source_key.msaa_samples;
+    shader_key.source_resource_format = source_key.resource_format;
+    shader_key.dest_original_resolution = dest_key.original_resolution;
+    shader_key.source_original_resolution = source_key.original_resolution;
+    shader_key.host_depth_source_original_resolution =
+        transfer.host_depth_source ? transfer.host_depth_source->key().original_resolution : 0;
+    if (depth) {
+      shader_key.mode =
+          transfer.host_depth_source
+              ? (source_key.is_depth ? TransferMode::kDepthAndHostDepthToDepth
+                                     : TransferMode::kColorAndHostDepthToDepth)
+              : (source_key.is_depth ? TransferMode::kDepthToDepth : TransferMode::kColorToDepth);
+    } else {
+      shader_key.mode =
+          source_key.is_depth ? TransferMode::kDepthToColor : TransferMode::kColorToColor;
+    }
+    if (transfer.host_depth_source)
+      shader_key.host_depth_source_msaa_samples = transfer.host_depth_source->key().msaa_samples;
+    if (!GetTransferPipelines(TransferPipelineKey(pass_key, shader_key)))
+      return nullptr;
+    if (depth &&
+        !command_processor_.GetVulkanDevice()->extensions().ext_EXT_shader_stencil_export) {
+      shader_key.mode =
+          source_key.is_depth ? TransferMode::kDepthToStencilBit : TransferMode::kColorToStencilBit;
+      shader_key.host_depth_source_msaa_samples = xenos::MsaaSamples::k1X;
+      shader_key.host_depth_source_original_resolution = 0;
+      if (!GetTransferPipelines(TransferPipelineKey(pass_key, shader_key)))
+        return nullptr;
+    }
+  }
+  command_processor_.EndRenderPass();
+  // Resolving is a read. Keep the original owners and host depth values;
+  // publishing this decoded view would accumulate format-rounding losses.
+  const auto& transfers = plan.transfers;
+  RenderTarget* targets[] = {dest};
+  PerformTransfersAndResolveClears(1, targets, &transfers, nullptr, nullptr);
+  last_update_framebuffer_ = nullptr;
+  GetResolveCopyRectanglesToDump(dump_base, dump_row_length_used, dump_rows, dump_pitch,
+                                 native_resolve_rectangles_);
+  command_processor_.native_gpu_diagnostics().RecordOperation(
+      NativeGpuDiagnostics::Operation::kAliasTransfer);
+  static uint64_t alias_count = 0;
+  if (++alias_count <= 8 || !(alias_count & 4095))
+    REXGPU_INFO("[native-resolve-alias] {} native surface reinterpretations", alias_count);
+  return dest;
+}
+
 bool VulkanRenderTargetCache::PrepareNativeResolve(const draw_util::ResolveInfo& resolve_info,
                                                    VulkanTextureCache& texture_cache,
-                                                   NativeResolvePlan& plan) {
+                                                   NativeResolvePlan& plan, bool memory_only) {
   plan.target_count = 0;
   plan.source = nullptr;
   plan.memory_only = false;
-  if (!native_resolve_enabled_ || !resolve_info.copy_dest_extent_length ||
-      resolve_info.copy_dest_info.copy_dest_array) {
+  if (!native_resolve_enabled_ || !resolve_info.copy_dest_extent_length) {
     return false;
   }
   if (int32_t ab_frames = REXCVAR_GET(native_resolve_ab_frames); ab_frames > 0) {
@@ -9119,11 +10798,13 @@ bool VulkanRenderTargetCache::PrepareNativeResolve(const draw_util::ResolveInfo&
   }
   const draw_util::ResolveEdramInfo& edram_info =
       is_depth ? resolve_info.depth_edram_info : resolve_info.color_edram_info;
-  if (edram_info.msaa_samples != xenos::MsaaSamples::k1X) {
+  if (!draw_util::NativeResolveSampleSelectValid(
+          edram_info.msaa_samples, resolve_info.copy_dest_coordinate_info.copy_sample_select,
+          is_depth)) {
     return false;
   }
   uint32_t dest_endian = uint32_t(resolve_info.copy_dest_info.copy_dest_endian);
-  if (dest_endian > uint32_t(xenos::Endian::k16in32)) {
+  if (dest_endian > uint32_t(xenos::Endian128::k8in128)) {
     return false;
   }
 
@@ -9133,27 +10814,57 @@ bool VulkanRenderTargetCache::PrepareNativeResolve(const draw_util::ResolveInfo&
   resolve_info.GetCopyEdramTileSpan(dump_base, dump_row_length_used, dump_rows, dump_pitch);
   GetResolveCopyRectanglesToDump(dump_base, dump_row_length_used, dump_rows, dump_pitch,
                                  native_resolve_rectangles_);
-  if (native_resolve_rectangles_.size() != 1) {
+  auto* alias_source = PrepareNativeResolveAliasSurface(
+      resolve_info, dump_base, dump_row_length_used, dump_rows, dump_pitch);
+  // Diagnostics: why a resolve can't come from a single render target.
+  auto log_unplanned = [&](const char* reason) {
+    if (!SharedMemory::CensusEnabled()) {
+      return;
+    }
+    static uint32_t logged = 0;
+    if (logged >= 32) {
+      return;
+    }
+    ++logged;
+    std::string owners;
+    for (const ResolveCopyDumpRectangle& owner : native_resolve_rectangles_) {
+      RenderTargetKey owner_key = static_cast<VulkanRenderTarget*>(owner.render_target)->key();
+      owners += fmt::format(" [{} base {} pitch {} format {} msaa {}, rows {}+{}]",
+                            owner_key.is_depth ? "depth" : "color",
+                            uint32_t(owner_key.base_tiles), uint32_t(owner_key.GetPitchTiles()),
+                            uint32_t(owner_key.resource_format),
+                            1u << uint32_t(owner_key.msaa_samples), uint32_t(owner.row_first),
+                            uint32_t(owner.rows));
+    }
+    REXGPU_INFO("[native-resolve-unplanned] {} to {:08X}: {}, sources{}",
+                is_depth ? "depth" : "color", resolve_info.copy_dest_base, reason,
+                owners.empty() ? std::string(" none") : owners);
+  };
+  auto* source = static_cast<VulkanRenderTarget*>(
+      alias_source
+          ? alias_source
+          : FindNativeResolveSource(dump_base, dump_row_length_used, dump_rows, dump_pitch));
+  if (!source) {
+    log_unplanned("source tiles missing or have different owners");
     return false;
   }
-  const ResolveCopyDumpRectangle& rectangle = native_resolve_rectangles_.front();
-  if (rectangle.row_first || rectangle.rows != dump_rows || rectangle.row_first_start ||
-      rectangle.row_last_end != dump_row_length_used) {
-    return false;
-  }
-  auto* source = static_cast<VulkanRenderTarget*>(rectangle.render_target);
   RenderTargetKey source_key = source->key();
   uint32_t original_base =
       is_depth ? resolve_info.depth_original_base : resolve_info.color_original_base;
   if (bool(source_key.is_depth) != is_depth || source_key.base_tiles != original_base ||
-      source_key.msaa_samples != xenos::MsaaSamples::k1X ||
+      source_key.msaa_samples != GetKeyMsaaSamples(edram_info.msaa_samples) ||
       source_key.GetPitchTiles() != edram_info.pitch_tiles) {
+    log_unplanned("source render target key differs");
     return false;
   }
 
   NativeResolveShader shader;
+  auto destination_packing = draw_util::GetNativeColorResolvePacking(
+      xenos::ColorFormat(resolve_info.copy_dest_info.copy_dest_format));
   NativeResolvePacking packing = NativeResolvePacking::kUint32;
-  uint32_t flags = 0;
+  uint32_t flags = resolve_info.copy_dest_info.copy_dest_array ? kNativeResolveFlagMemoryArray : 0u;
+  if (resolve_info.copy_dest_info.copy_dest_exp_bias)
+    flags |= kNativeResolveFlagExpBias;
   if (is_depth) {
     shader = NativeResolveShader::kDepth;
     if (source_key.GetDepthFormat() == xenos::DepthRenderTargetFormat::kD24FS8) {
@@ -9165,13 +10876,12 @@ bool VulkanRenderTargetCache::PrepareNativeResolve(const draw_util::ResolveInfo&
   } else {
     auto guest_format = xenos::ColorRenderTargetFormat(edram_info.format);
     xenos::ColorRenderTargetFormat source_format = source_key.GetColorFormat();
-    if (resolve_info.copy_dest_info.copy_dest_exp_bias ||
-        guest_format == xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA ||
-        source_format == xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA ||
-        !xenos::IsColorResolveFormatBitwiseEquivalent(
-            guest_format, xenos::ColorFormat(resolve_info.copy_dest_info.copy_dest_format))) {
+    if (destination_packing == draw_util::NativeColorResolveDestination::kUnsupported) {
       return false;
     }
+    if (!xenos::IsColorResolveFormatBitwiseEquivalent(
+            source_format, xenos::ColorFormat(resolve_info.copy_dest_info.copy_dest_format)))
+      flags |= kNativeResolveFlagConvertColor;
     bool source_is_integer = false;
     GetColorOwnershipTransferVulkanFormat(source_format, source_key.msaa_samples,
                                           &source_is_integer);
@@ -9194,17 +10904,39 @@ bool VulkanRenderTargetCache::PrepareNativeResolve(const draw_util::ResolveInfo&
         packing = NativeResolvePacking::k2101010;
         swap_supported = true;
         break;
+      case xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA:
+        shader = NativeResolveShader::kColorFloat;
+        packing = NativeResolvePacking::kGamma8888;
+        swap_supported = true;
+        break;
+      case xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT:
+      case xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16:
+        shader = NativeResolveShader::kColorFloat;
+        packing = NativeResolvePacking::kFloat7e3;
+        swap_supported = true;
+        break;
+      case xenos::ColorRenderTargetFormat::k_16_16:
+      case xenos::ColorRenderTargetFormat::k_16_16_16_16:
+        shader =
+            source_is_integer ? NativeResolveShader::kColorUint : NativeResolveShader::kColorFloat;
+        packing = NativeResolvePacking::kSint16;
+        swap_supported = true;
+        break;
       case xenos::ColorRenderTargetFormat::k_16_16_FLOAT:
       case xenos::ColorRenderTargetFormat::k_16_16_16_16_FLOAT:
         shader =
             source_is_integer ? NativeResolveShader::kColorUint : NativeResolveShader::kColorFloat;
-        packing = source_is_integer ? NativeResolvePacking::kUint16 : NativeResolvePacking::kFloat16;
+        packing =
+            source_is_integer ? NativeResolvePacking::kUint16 : NativeResolvePacking::kFloat16;
+        swap_supported = true;
         break;
       case xenos::ColorRenderTargetFormat::k_32_FLOAT:
       case xenos::ColorRenderTargetFormat::k_32_32_FLOAT:
         shader =
             source_is_integer ? NativeResolveShader::kColorUint : NativeResolveShader::kColorFloat;
-        packing = source_is_integer ? NativeResolvePacking::kUint32 : NativeResolvePacking::kFloat32;
+        packing =
+            source_is_integer ? NativeResolvePacking::kUint32 : NativeResolvePacking::kFloat32;
+        swap_supported = true;
         break;
       default:
         return false;
@@ -9215,6 +10947,8 @@ bool VulkanRenderTargetCache::PrepareNativeResolve(const draw_util::ResolveInfo&
       }
       flags |= kNativeResolveFlagSwapRedBlue;
     }
+    if (xenos::IsColorRenderTargetFormat64bpp(source_format))
+      flags |= kNativeResolveFlagSource64bpp;
   }
 
   uint32_t x0 = resolve_info.rect_x0;
@@ -9222,25 +10956,47 @@ bool VulkanRenderTargetCache::PrepareNativeResolve(const draw_util::ResolveInfo&
   uint32_t x1 = x0 + (uint32_t(resolve_info.coordinate_info.width_div_8)
                       << xenos::kResolveAlignmentPixelsLog2);
   uint32_t y1 = y0 + (resolve_info.height_div_8 << xenos::kResolveAlignmentPixelsLog2);
+  uint32_t source_scale_x = GetRenderTargetScaleX(source_key);
+  uint32_t source_scale_y = GetRenderTargetScaleY(source_key);
+  auto source_layout = draw_util::GetNativeResolveSourceLayout(
+      x0, y0, x1 - x0, y1 - y0, source_scale_x, source_scale_y,
+      source_key.GetWidth() * source_scale_x,
+      (source->tile_rows() * xenos::kEdramTileHeightSamples >>
+       uint32_t(source_key.msaa_samples != xenos::MsaaSamples::k1X)) *
+          source_scale_y,
+      edram_info.msaa_samples, source_key.msaa_samples, !is_depth && source_key.Is64bpp(),
+      edram_info.pitch_tiles);
+  if (!source_layout) {
+    log_unplanned("native source image does not cover the folded tile range");
+    return false;
+  }
   uint32_t dest_pitch = uint32_t(resolve_info.copy_dest_coordinate_info.pitch_aligned_div_32)
                         << xenos::kTextureTileWidthHeightLog2;
   // Original resolution render targets resolve to unscaled textures and memory.
   bool scaled = IsDrawResolutionScaled() && !source_key.original_resolution;
   VulkanTextureCache::NativeResolveTarget found[VulkanTextureCache::kMaxNativeResolveTargets];
-  uint32_t found_count = texture_cache.FindNativeResolveTargets(
-      resolve_info.copy_dest_base_raw, dest_pitch,
-      xenos::TextureFormat(resolve_info.copy_dest_info.copy_dest_format),
-      xenos::Endian(dest_endian), scaled, found);
-  bool memory_only_all = REXCVAR_GET(native_resolve_debug_memory_only_all);
+  uint32_t memory_size_log2 =
+      is_depth ? 2u : draw_util::GetNativeColorResolveSizeLog2(destination_packing);
+  uint32_t found_count =
+      resolve_info.copy_dest_info.copy_dest_array || memory_size_log2 < 2u || memory_size_log2 > 3u
+          ? 0
+          : texture_cache.FindNativeResolveTargets(
+                resolve_info.copy_dest_base_raw, dest_pitch,
+                xenos::TextureFormat(resolve_info.copy_dest_info.copy_dest_format),
+                xenos::Endian(dest_endian), scaled, found);
+  bool memory_only_all = memory_only || REXCVAR_GET(native_resolve_debug_memory_only_all);
   // Textures written through a unorm view of their own format
   // (native_resolve_unorm_views) are exact targets only for a float resolve of
   // a source of the same format.
   bool unorm_targets_allowed =
       shader == NativeResolveShader::kColorFloat &&
       (packing == NativeResolvePacking::k8888 || packing == NativeResolvePacking::k2101010) &&
-      !source_key.is_depth;
-  VkFormat source_vulkan_format =
-      unorm_targets_allowed ? GetColorVulkanFormat(source_key.GetColorFormat()) : VK_FORMAT_UNDEFINED;
+      !source_key.is_depth && !resolve_info.copy_dest_info.copy_dest_exp_bias &&
+      !(flags & kNativeResolveFlagConvertColor) &&
+      xenos::IsSingleCopySampleSelected(resolve_info.copy_dest_coordinate_info.copy_sample_select);
+  VkFormat source_vulkan_format = unorm_targets_allowed
+                                      ? GetColorVulkanFormat(source_key.GetColorFormat())
+                                      : VK_FORMAT_UNDEFINED;
   bool any_own_format_target = false;
   for (uint32_t i = 0; i < found_count && !memory_only_all; ++i) {
     if (found[i].width > x0 && found[i].height > y0) {
@@ -9279,7 +11035,10 @@ bool VulkanRenderTargetCache::PrepareNativeResolve(const draw_util::ResolveInfo&
     plan.memory_only = true;
   }
   plan.source = source;
-  plan.shader = shader;
+  plan.shader =
+      source_key.msaa_samples == xenos::MsaaSamples::k1X
+          ? shader
+          : NativeResolveShader(uint32_t(shader) + uint32_t(NativeResolveShader::kColorFloatMS));
   plan.packing = packing;
   plan.flags = flags;
   plan.x0 = x0;
@@ -9288,9 +11047,24 @@ bool VulkanRenderTargetCache::PrepareNativeResolve(const draw_util::ResolveInfo&
   plan.y1 = y1;
   plan.dest_base = resolve_info.copy_dest_base_raw & 0x1FFFFFFF;
   plan.dest_pitch_texels = dest_pitch;
-  plan.memory_flags = kNativeResolveFlagWriteMemory |
-                      (dest_endian << kNativeResolveFlagMemoryEndianShift);
-  if (!is_depth && xenos::IsColorRenderTargetFormat64bpp(source_key.GetColorFormat())) {
+  plan.dest_height_texels = uint32_t(resolve_info.copy_dest_coordinate_info.height_aligned_div_32)
+                            << 5;
+  plan.dest_slice = uint32_t(resolve_info.copy_dest_info.copy_dest_slice);
+  plan.exp_bias = std::ldexp(1.0f, int32_t(resolve_info.copy_dest_info.copy_dest_exp_bias));
+  plan.sample_select = uint32_t(resolve_info.copy_dest_coordinate_info.copy_sample_select);
+  plan.sample_map =
+      edram_info.msaa_samples == xenos::MsaaSamples::k4X
+          ? 0xD8u
+          : draw_util::GetD3D10SampleIndexForGuest2xMSAA(0, msaa_2x_attachments_supported_) |
+                (draw_util::GetD3D10SampleIndexForGuest2xMSAA(1, msaa_2x_attachments_supported_)
+                 << 2);
+  plan.source_layout = source_layout.packed;
+  plan.destination_packing = is_depth ? 0u : uint32_t(destination_packing);
+  plan.memory_flags =
+      kNativeResolveFlagWriteMemory | ((dest_endian & 3u) << kNativeResolveFlagMemoryEndianShift) |
+      (dest_endian >= 4u ? kNativeResolveFlagMemoryEndianHigh : 0u) |
+      kNativeResolveFlagMemorySizeValid | (memory_size_log2 << kNativeResolveFlagMemorySizeShift);
+  if (memory_size_log2 == 3u) {
     plan.memory_flags |= kNativeResolveFlagMemory64bpp;
   }
   // With draw resolution scaling, the resolved memory is the scaled resolve
@@ -9310,11 +11084,1516 @@ bool VulkanRenderTargetCache::PrepareNativeResolve(const draw_util::ResolveInfo&
   return true;
 }
 
+void VulkanRenderTargetCache::CompactNativeResolveBuffers(uint64_t target_bytes) {
+  auto lock = native_resolve_buffers_critical_region_.Acquire();
+  const auto* device = command_processor_.GetVulkanDevice();
+  uint32_t page_size = uint32_t(rex::memory::page_size());
+  size_t count = native_resolve_buffers_.size();
+  for (size_t i = 0; i < count && native_resolve_buffer_bytes_ > target_bytes; ++i) {
+    if (native_resolve_buffers_[i].use_count() != 1)
+      continue;
+    auto old = native_resolve_buffers_[i];
+    if (!old->valid || old->valid_pages.empty())
+      continue;
+    uint32_t live = uint32_t(draw_util::CountPageFlagsSet(old->valid_pages));
+    if (!live || live >= old->valid_pages.size() / 2)
+      continue;
+    uint64_t scale_area =
+        old->scaled ? uint64_t(draw_resolution_scale_x()) * draw_resolution_scale_y() : 1;
+    std::vector<std::shared_ptr<NativeResolveBuffer>> parts;
+    uint64_t total_capacity = 0;
+    for (uint32_t page = 0; page < old->valid_pages.size();) {
+      if (!old->valid_pages[page]) {
+        ++page;
+        continue;
+      }
+      uint32_t first = page++;
+      while (page < old->valid_pages.size() && old->valid_pages[page])
+        ++page;
+      auto part = std::make_shared<NativeResolveBuffer>();
+      part->base = part->extent_start = old->extent_start + first * page_size;
+      part->extent_length = (page - first) * page_size;
+      part->capacity =
+          rex::align(VkDeviceSize(part->extent_length) * scale_area, VkDeviceSize(64) << 10);
+      total_capacity += part->capacity;
+      part->scaled = old->scaled;
+      part->shared = true;
+      part->shared_memory = old->shared_memory;
+      part->texture_cache = old->texture_cache;
+      part->pending_memory = old->pending_memory;
+      part->valid_pages.assign(page - first, 1);
+      parts.push_back(std::move(part));
+    }
+    if (total_capacity >= old->capacity / 2)
+      continue;
+    for (const auto& part : parts) {
+      if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
+              device, part->capacity,
+              VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+              ui::vulkan::util::MemoryPurpose::kDeviceLocal, part->buffer, part->memory)) {
+        for (const auto& allocated : parts) {
+          if (allocated->buffer)
+            device->functions().vkDestroyBuffer(device->device(), allocated->buffer, nullptr);
+          if (allocated->memory)
+            device->functions().vkFreeMemory(device->device(), allocated->memory, nullptr);
+        }
+        return;  // The original native owner has not changed.
+      }
+    }
+    command_processor_.EndRenderPass();
+    command_processor_.PushBufferMemoryBarrier(
+        old->buffer, 0, VK_WHOLE_SIZE, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+        VK_ACCESS_TRANSFER_READ_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
+    command_processor_.SubmitBarriers(true);
+    old->last_submission = command_processor_.GetCurrentSubmission();
+    for (const auto& part : parts) {
+      VkBufferCopy region = {VkDeviceSize(part->extent_start - old->base) * scale_area, 0,
+                             VkDeviceSize(part->extent_length) * scale_area};
+      command_processor_.deferred_command_buffer().CmdVkCopyBuffer(old->buffer, part->buffer, 1,
+                                                                   &region);
+      part->last_submission = command_processor_.GetCurrentSubmission();
+      part->valid = true;
+      native_resolve_buffers_.push_back(part);
+      native_resolve_buffer_bytes_ += part->capacity;
+    }
+    old->valid = old->pending_memory = false;
+    std::fill(old->valid_pages.begin(), old->valid_pages.end(), 0);
+    if (++native_resolve_compactions_ <= 8 || !(native_resolve_compactions_ & 255))
+      REXGPU_INFO("[native-buffer-compact] {} bytes retain {} live bytes in {} native resources",
+                  old->capacity, uint64_t(live) * page_size * scale_area, parts.size());
+  }
+}
+
+VulkanRenderTargetCache::NativeResolveBuffer* VulkanRenderTargetCache::AcquireNativeResolveBuffer(
+    VkDeviceSize size) {
+  uint64_t completed = command_processor_.GetCompletedSubmission();
+  NativeResolveBuffer* result = nullptr;
+  {
+    auto global_lock = native_resolve_buffers_critical_region_.Acquire();
+    // Buffers are immutable while a submission can still read or write them.
+    // Reuse a completed buffer, preferring an invalid one and the closest size.
+    for (const auto& candidate : native_resolve_buffers_) {
+      if (candidate.use_count() > 1 || candidate->last_submission > completed ||
+          candidate->capacity < size || IsNativeResolveBufferLive(*candidate)) {
+        continue;
+      }
+      if (!result || (result->valid && !candidate->valid) ||
+          (result->valid == candidate->valid && candidate->capacity < result->capacity)) {
+        result = candidate.get();
+      }
+    }
+    if (result) {
+      if (result->watch) {
+        result->shared_memory->UnwatchMemoryRange(result->watch);
+        result->watch = nullptr;
+      }
+      result->valid = false;
+      result->shared = false;
+      result->padding_fresh = false;
+      result->valid_pages.clear();
+      result->last_submission = command_processor_.GetCurrentSubmission();
+    }
+  }
+  if (result) {
+    command_processor_.PushBufferMemoryBarrier(
+        result->buffer, 0, VK_WHOLE_SIZE, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+        VK_ACCESS_TRANSFER_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
+    return result;
+  }
+  VkDeviceSize capacity = rex::align(size, VkDeviceSize(64) << 10);
+  // Scaled resolves take the scale's pixel count times the memory: the same
+  // set of targets has to fit at any resolution scale.
+  uint64_t limit = (uint64_t(std::clamp(REXCVAR_GET(native_resolve_buffer_mb), 1, 512)) << 20) *
+                   (uint64_t(draw_resolution_scale_x()) * draw_resolution_scale_y());
+  // Diagnostic: why buffers over the target are retained, once a second.
+  static const bool log_retained = std::getenv("REX_NATIVE_RESOLVE_BUFFER_LOG") != nullptr;
+  if (log_retained && native_resolve_buffer_bytes_ > limit) {
+    static uint64_t last_log = 0;
+    uint64_t now = uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
+    if (now - last_log > 1000000000ull) {
+      last_log = now;
+      auto lock = native_resolve_buffers_critical_region_.Acquire();
+      uint32_t counts[8] = {};
+      std::map<uint32_t, uint32_t> live_extents;
+      for (const auto& buffer : native_resolve_buffers_) {
+        ++counts[0];
+        counts[1] += buffer->valid;
+        counts[2] += buffer->pending_memory;
+        counts[3] += buffer->scaled;
+        counts[4] += buffer.use_count() > 1;
+        counts[5] += buffer->last_submission > completed;
+        bool live = IsNativeResolveBufferLive(*buffer);
+        counts[6] += live;
+        counts[7] += live && !buffer->valid;
+        if (live)
+          ++live_extents[buffer->extent_start];
+      }
+      REXGPU_INFO(
+          "[native-resolve-buffers] {} MiB over the {} MiB target in {} buffers: {} valid, {} "
+          "pending memory, {} scaled, {} referenced, {} in flight, {} live ({} of them invalid), "
+          "{} live extents",
+          native_resolve_buffer_bytes_ >> 20, limit >> 20, counts[0], counts[1], counts[2],
+          counts[3], counts[4], counts[5], counts[6], counts[7], live_extents.size());
+      size_t shown = 0;
+      for (const auto& [start, count] : live_extents) {
+        if (shown++ >= 6)
+          break;
+        REXGPU_INFO("[native-resolve-buffers]   {:08X}: {} live buffers", start, count);
+      }
+    }
+  }
+  if (capacity > limit || native_resolve_buffer_bytes_ > limit - capacity ||
+      native_resolve_buffers_.size() >= 512) {
+    CompactNativeResolveBuffers(capacity < limit ? limit - capacity : 0);
+    auto lock = native_resolve_buffers_critical_region_.Acquire();
+    const auto* device = command_processor_.GetVulkanDevice();
+    std::erase_if(native_resolve_buffers_, [&](const auto& old) {
+      if (old.use_count() != 1 || old->last_submission > completed ||
+          IsNativeResolveBufferLive(*old))
+        return false;
+      if (old->watch)
+        old->shared_memory->UnwatchMemoryRange(old->watch);
+      device->functions().vkDestroyBuffer(device->device(), old->buffer, nullptr);
+      device->functions().vkFreeMemory(device->device(), old->memory, nullptr);
+      native_resolve_buffer_bytes_ -= old->capacity;
+      return true;
+    });
+    // A cache target cannot discard the only copy of live GPU-written data.
+    // Retain it above the target until native page versions can be reclaimed.
+    // Up to twice the target, though: past that, refuse, and the caller takes
+    // the general path, rather than growing until GPU memory runs out.
+    if (native_resolve_buffer_bytes_ + capacity > limit * 2) {
+      static uint64_t refused = 0;
+      if (++refused <= 8 || !(refused & 1023)) {
+        REXGPU_WARN("[native-resolve-buffers] {} MiB live, over twice the {} MiB target: "
+                    "resolving through the general path ({})",
+                    native_resolve_buffer_bytes_ >> 20, limit >> 20, refused);
+      }
+      return nullptr;
+    }
+  }
+  auto allocation = std::make_shared<NativeResolveBuffer>();
+  if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
+          command_processor_.GetVulkanDevice(), capacity,
+          VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+          ui::vulkan::util::MemoryPurpose::kDeviceLocal, allocation->buffer, allocation->memory)) {
+    return nullptr;
+  }
+  allocation->capacity = capacity;
+  allocation->last_submission = command_processor_.GetCurrentSubmission();
+  result = allocation.get();
+  native_resolve_buffers_.push_back(std::move(allocation));
+  native_resolve_buffer_bytes_ += capacity;
+  return result;
+}
+
+bool VulkanRenderTargetCache::IsNativeResolveBufferLive(const NativeResolveBuffer& buffer) const {
+  // Also retain native owners whose bytes were materialized for a diagnostic
+  // read. Materializing a version does not retire its resource-local owner.
+  if (buffer.pending_memory)
+    return true;
+  if (!buffer.valid || !buffer.shared_memory)
+    return false;
+  if (buffer.scaled)
+    return true;
+  if (buffer.valid_pages.empty())
+    return buffer.shared_memory->IsRangeGpuWritten(buffer.extent_start, buffer.extent_length);
+  return buffer.shared_memory->IsAnyGpuWrittenPage(buffer.extent_start, buffer.valid_pages);
+}
+
+void VulkanRenderTargetCache::ClearNativeResolveBuffers() {
+  // Shutdown and cache clear have already waited for all queue operations.
+  std::vector<std::shared_ptr<NativeResolveBuffer>> allocations;
+  {
+    auto global_lock = native_resolve_buffers_critical_region_.Acquire();
+    if (native_resolve_page_watch_) {
+      native_resolve_page_shared_memory_->UnregisterGlobalWatch(native_resolve_page_watch_);
+      native_resolve_page_watch_ = nullptr;
+      native_resolve_page_shared_memory_ = nullptr;
+    }
+    allocations = std::move(native_resolve_buffers_);
+    native_resolve_buffer_bytes_ = 0;
+    multi_extent_resolve_bases_.clear();
+    for (const auto& allocation : allocations) {
+      if (allocation->watch) {
+        allocation->shared_memory->UnwatchMemoryRange(allocation->watch);
+        allocation->watch = nullptr;
+      }
+      allocation->valid = false;
+    }
+  }
+  const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+  for (const auto& allocation : allocations) {
+    vulkan_device->functions().vkDestroyBuffer(vulkan_device->device(), allocation->buffer,
+                                               nullptr);
+    vulkan_device->functions().vkFreeMemory(vulkan_device->device(), allocation->memory, nullptr);
+  }
+}
+
+bool VulkanRenderTargetCache::IsNativeResolveBufferRangeValid(const NativeResolveBuffer& buffer,
+                                                              uint32_t address,
+                                                              uint32_t length) const {
+  if (!buffer.valid)
+    return false;
+  if (buffer.valid_pages.empty())
+    return true;
+  uint32_t page_size = uint32_t(rex::memory::page_size());
+  uint32_t first = (address - buffer.extent_start) / page_size;
+  uint32_t last = (address + length - 1 - buffer.extent_start) / page_size;
+  return draw_util::AllPageFlagsSet(
+      std::span<const uint8_t>(buffer.valid_pages).subspan(first, last + 1 - first));
+}
+
+VulkanRenderTargetCache::NativeResolveBuffer* VulkanRenderTargetCache::FindNativeResolveBufferRange(
+    uint32_t address, uint32_t length, bool scaled) {
+  // The caller holds native_resolve_buffers_critical_region_.
+  if (!REXCVAR_GET(native_resolve_buffer_reads) || !length ||
+      uint64_t(address) + length > SharedMemory::kBufferSize) {
+    return nullptr;
+  }
+  uint64_t scale_area =
+      scaled ? uint64_t(draw_resolution_scale_x()) * draw_resolution_scale_y() : 1;
+  for (auto it = native_resolve_buffers_.rbegin(); it != native_resolve_buffers_.rend(); ++it) {
+    NativeResolveBuffer& allocation = **it;
+    if (!allocation.valid || allocation.scaled != scaled || address < allocation.extent_start ||
+        uint64_t(address) + length > uint64_t(allocation.extent_start) + allocation.extent_length) {
+      continue;
+    }
+    if (!IsNativeResolveBufferRangeValid(allocation, address, length))
+      continue;
+    VkDeviceSize offset = VkDeviceSize(address - allocation.base) * scale_area;
+    if (!(offset %
+          command_processor_.GetVulkanDevice()->properties().minStorageBufferOffsetAlignment)) {
+      return &allocation;
+    }
+  }
+  return nullptr;
+}
+
+bool VulkanRenderTargetCache::GetComposedNativeResolveSources(
+    uint32_t address, uint32_t length, bool scaled, SharedMemory& shared_memory,
+    std::vector<ComposedSource>& sources_out) {
+  // The caller holds native_resolve_buffers_critical_region_.
+  sources_out.clear();
+  if (!REXCVAR_GET(native_resolve_buffer_reads) || !REXCVAR_GET(native_resolve_composed_reads) ||
+      !length || uint64_t(address) + length > SharedMemory::kBufferSize) {
+    return false;
+  }
+  uint64_t end = uint64_t(address) + length;
+  std::vector<ComposedSource> buffers;
+  for (const auto& candidate : native_resolve_buffers_) {
+    if (candidate->valid && candidate->scaled == scaled && candidate->extent_start < end &&
+        address < uint64_t(candidate->extent_start) + candidate->extent_length) {
+      if (candidate->valid_pages.empty()) {
+        buffers.push_back({candidate.get(), candidate->extent_start, candidate->extent_length});
+      } else {
+        uint32_t page_size = uint32_t(rex::memory::page_size());
+        // A small input may intersect a much larger retained allocation. Only
+        // inspect the pages it can actually use, including partial edge pages.
+        uint32_t page_first =
+            (std::max(address, candidate->extent_start) - candidate->extent_start) / page_size;
+        uint32_t page_end =
+            uint32_t((std::min(end, uint64_t(candidate->extent_start) + candidate->extent_length) -
+                      candidate->extent_start + page_size - 1) /
+                     page_size);
+        for (uint32_t page = page_first; page < page_end;) {
+          if (!candidate->valid_pages[page]) {
+            ++page;
+            continue;
+          }
+          uint32_t first = page++;
+          while (page < page_end && candidate->valid_pages[page])
+            ++page;
+          uint64_t first_byte =
+              std::max(uint64_t(address), uint64_t(candidate->extent_start) + first * page_size);
+          uint64_t end_byte = std::min(end, uint64_t(candidate->extent_start) + page * page_size);
+          if (first_byte < end_byte)
+            buffers.push_back(
+                {candidate.get(), uint32_t(first_byte), uint32_t(end_byte - first_byte)});
+        }
+      }
+    }
+  }
+  if (buffers.empty()) {
+    return false;
+  }
+  std::sort(buffers.begin(), buffers.end(),
+            [](const ComposedSource& a, const ComposedSource& b) { return a.address < b.address; });
+  // Between the buffers, only pages without any GPU-written data: those
+  // bytes are the guest memory's.
+  auto add_gap = [&](uint64_t gap_start, uint64_t gap_end) {
+    if (gap_start >= gap_end) {
+      return true;
+    }
+    if (shared_memory.IsRangeGpuWritten(uint32_t(gap_start), uint32_t(gap_end - gap_start))) {
+      return false;
+    }
+    sources_out.push_back({nullptr, uint32_t(gap_start), uint32_t(gap_end - gap_start)});
+    return true;
+  };
+  uint64_t cursor = address;
+  for (const auto& buffer : buffers) {
+    if (cursor >= end)
+      break;
+    uint64_t buffer_end = uint64_t(buffer.address) + buffer.length;
+    if (buffer_end <= cursor) {
+      continue;
+    }
+    if (!add_gap(cursor, std::min(end, uint64_t(buffer.address)))) {
+      sources_out.clear();
+      return false;
+    }
+    uint64_t covered_start = std::max(cursor, uint64_t(buffer.address));
+    uint64_t covered_end = std::min(end, buffer_end);
+    sources_out.push_back(
+        {buffer.buffer, uint32_t(covered_start), uint32_t(covered_end - covered_start)});
+    cursor = covered_end;
+  }
+  if (!add_gap(cursor, end)) {
+    sources_out.clear();
+    return false;
+  }
+  return true;
+}
+
+bool VulkanRenderTargetCache::RecordComposedNativeResolveRange(
+    const std::vector<ComposedSource>& sources, uint32_t address, bool scaled,
+    SharedMemory& shared_memory, VkBuffer destination_buffer, VkDeviceSize destination_offset) {
+  uint64_t scale_area =
+      scaled ? uint64_t(draw_resolution_scale_x()) * draw_resolution_scale_y() : 1;
+  for (const ComposedSource& source : sources) {
+    if (source.buffer) {
+      command_processor_.PushBufferMemoryBarrier(
+          source.buffer->buffer, VkDeviceSize(source.address - source.buffer->base) * scale_area,
+          VkDeviceSize(source.length) * scale_area, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+          VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
+    }
+  }
+  command_processor_.SubmitBarriers(true);
+  DeferredCommandBuffer& command_buffer = command_processor_.deferred_command_buffer();
+  for (const ComposedSource& source : sources) {
+    VkDeviceSize destination =
+        destination_offset + VkDeviceSize(source.address - address) * scale_area;
+    VkDeviceSize source_size = VkDeviceSize(source.length) * scale_area;
+    if (source.buffer) {
+      VkBufferCopy region = {VkDeviceSize(source.address - source.buffer->base) * scale_area,
+                             destination, source_size};
+      command_buffer.CmdVkCopyBuffer(source.buffer->buffer, destination_buffer, 1, &region);
+    } else if (scaled) {
+      // Guest memory has no data at the higher resolution.
+      command_buffer.CmdVkFillBuffer(destination_buffer, destination, source_size, 0);
+    } else {
+      if (!UploadGuestMemoryToBuffer(source.address, source.length, destination_buffer,
+                                     destination)) {
+        return false;
+      }
+      // A CPU write must reload what was made from it, as with any guest
+      // memory upload.
+      shared_memory.WatchCpuMemoryRange(source.address, source.length);
+    }
+  }
+  return true;
+}
+
+bool VulkanRenderTargetCache::CanComposeNativeResolveRange(uint32_t address, uint32_t length,
+                                                           bool scaled,
+                                                           SharedMemory& shared_memory) {
+  auto global_lock = native_resolve_buffers_critical_region_.Acquire();
+  std::vector<ComposedSource> sources;
+  return GetComposedNativeResolveSources(address, length, scaled, shared_memory, sources);
+}
+
+bool VulkanRenderTargetCache::ComposeNativeResolveRange(uint32_t address, uint32_t length,
+                                                        bool scaled, SharedMemory& shared_memory,
+                                                        VkDescriptorBufferInfo& buffer_info) {
+  std::vector<ComposedSource> sources;
+  {
+    auto global_lock = native_resolve_buffers_critical_region_.Acquire();
+    if (!GetComposedNativeResolveSources(address, length, scaled, shared_memory, sources)) {
+      return false;
+    }
+    for (const ComposedSource& source : sources) {
+      if (source.buffer) {
+        source.buffer->last_submission = command_processor_.GetCurrentSubmission();
+      }
+    }
+  }
+  uint64_t scale_area =
+      scaled ? uint64_t(draw_resolution_scale_x()) * draw_resolution_scale_y() : 1;
+  VkDeviceSize size = VkDeviceSize(length) * scale_area;
+  // Never valid itself: it only lives until the texture load reading it is done.
+  NativeResolveBuffer* composed = AcquireNativeResolveBuffer(size);
+  if (!composed) {
+    return false;
+  }
+  if (!RecordComposedNativeResolveRange(sources, address, scaled, shared_memory, composed->buffer,
+                                        0)) {
+    return false;
+  }
+  command_processor_.PushBufferMemoryBarrier(
+      composed->buffer, 0, size, VK_PIPELINE_STAGE_TRANSFER_BIT,
+      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+      VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
+  buffer_info = {composed->buffer, 0, size};
+  static uint64_t composed_count = 0;
+  if (++composed_count <= 8 || !(composed_count & 255)) {
+    REXGPU_INFO("[native-resolve-composed-read] {} bytes at {:08X} from {} parts, scaled={} ({})",
+                length, address, sources.size(), scaled, composed_count);
+  }
+  return true;
+}
+
+bool VulkanRenderTargetCache::SnapshotNativeVertexStreams(std::span<const NativeVertexRange> ranges,
+                                                          uint32_t size,
+                                                          SharedMemory& shared_memory,
+                                                          VkDescriptorBufferInfo& buffer_info,
+                                                          std::span<const uint8_t> index_snapshot) {
+  if (!size || size > command_processor_.GetVulkanDevice()->properties().maxStorageBufferRange ||
+      (size & 3))
+    return false;
+  if (!index_snapshot.empty() && (ranges.empty() || ranges.back().size != index_snapshot.size()))
+    return false;
+  auto global_lock = native_resolve_buffers_critical_region_.Acquire();
+  std::vector<std::vector<ComposedSource>> inputs;
+  inputs.reserve(ranges.size());
+  for (const auto& range : ranges) {
+    if (!range.size || ((range.address | range.size | range.offset) & 3) ||
+        range.address >= SharedMemory::kBufferSize ||
+        range.size > SharedMemory::kBufferSize - range.address || range.offset > size ||
+        range.size > size - range.offset)
+      return false;
+    auto& sources = inputs.emplace_back();
+    if (!index_snapshot.empty() && &range == &ranges.back())
+      continue;
+    if (!shared_memory.IsRangeGpuWritten(range.address, range.size)) {
+      sources.push_back({nullptr, range.address, range.size});
+    } else if (!GetComposedNativeResolveSources(range.address, range.size, false, shared_memory,
+                                                sources)) {
+      return false;
+    }
+    for (const auto& source : sources) {
+      if (source.buffer)
+        source.buffer->last_submission = command_processor_.GetCurrentSubmission();
+    }
+  }
+  auto* snapshot = AcquireNativeResolveBuffer(size);
+  if (!snapshot)
+    return false;
+  for (size_t i = 0; i < ranges.size(); ++i) {
+    if (!index_snapshot.empty() && i + 1 == ranges.size()) {
+      if (!UploadGuestMemoryToBuffer(ranges[i].address, ranges[i].size, snapshot->buffer,
+                                     ranges[i].offset, index_snapshot.data()))
+        return false;
+      continue;
+    }
+    if (!RecordComposedNativeResolveRange(inputs[i], ranges[i].address, false, shared_memory,
+                                          snapshot->buffer, ranges[i].offset))
+      return false;
+  }
+  command_processor_.PushBufferMemoryBarrier(
+      snapshot->buffer, 0, size, VK_PIPELINE_STAGE_TRANSFER_BIT,
+      VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+      VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
+  buffer_info = {snapshot->buffer, 0, size};
+  return true;
+}
+
+bool VulkanRenderTargetCache::PrepareNativeMemExport(uint32_t address, uint32_t length,
+                                                     VulkanSharedMemory& shared_memory,
+                                                     VulkanTextureCache& texture_cache,
+                                                     VkDescriptorBufferInfo& buffer_info,
+                                                     uint32_t index_snapshot_address,
+                                                     std::span<const uint8_t> index_snapshot) {
+  uint32_t mask = uint32_t(rex::memory::page_size()) - 1;
+  if (!REXCVAR_GET(native_resolve_buffers) || !REXCVAR_GET(native_resolve_buffer_reads) ||
+      !REXCVAR_GET(native_resolve_buffer_lazy_memory) || !length ||
+      address >= SharedMemory::kBufferSize || length > SharedMemory::kBufferSize - address)
+    return false;
+  uint32_t first = address & ~mask;
+  uint32_t size = ((address + length + mask) & ~mask) - first;
+  if (size > (128u << 20))
+    return false;
+  if (!index_snapshot.empty() &&
+      (((index_snapshot_address | uint32_t(index_snapshot.size())) & 3u) ||
+       index_snapshot_address < first || index_snapshot_address - first >= size ||
+       index_snapshot.size() > size - (index_snapshot_address - first)))
+    return false;
+  auto global_lock = native_resolve_buffers_critical_region_.Acquire();
+  std::vector<ComposedSource> sources;
+  if (!shared_memory.IsRangeGpuWritten(first, size)) {
+    sources.push_back({nullptr, first, size});
+  } else if (!GetComposedNativeResolveSources(first, size, false, shared_memory, sources)) {
+    return false;
+  }
+  for (const auto& source : sources)
+    if (source.buffer)
+      source.buffer->last_submission = command_processor_.GetCurrentSubmission();
+  auto* output = AcquireNativeResolveBuffer(size);
+  if (!output ||
+      !RecordComposedNativeResolveRange(sources, first, false, shared_memory, output->buffer, 0))
+    return false;
+  if (!index_snapshot.empty()) {
+    // Bounds were proved from these frozen indices. Do not reload a newer CPU
+    // stream into the buffer the expanded vertex or compute shader will read.
+    command_processor_.PushBufferMemoryBarrier(
+        output->buffer, index_snapshot_address - first, index_snapshot.size(),
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED,
+        VK_QUEUE_FAMILY_IGNORED, false);
+    command_processor_.SubmitBarriers(true);
+    if (!UploadGuestMemoryToBuffer(index_snapshot_address, uint32_t(index_snapshot.size()),
+                                   output->buffer, index_snapshot_address - first,
+                                   index_snapshot.data()))
+      return false;
+  }
+  output->base = output->extent_start = first;
+  output->extent_length = size;
+  output->scaled = false;
+  output->shared = true;
+  output->shared_memory = &shared_memory;
+  output->texture_cache = &texture_cache;
+  output->valid_pages.assign(size / uint32_t(rex::memory::page_size()), 0);
+  if (!EnsureNativeResolvePageWatch(shared_memory))
+    return false;
+  command_processor_.PushBufferMemoryBarrier(
+      output->buffer, 0, size, VK_PIPELINE_STAGE_TRANSFER_BIT,
+      VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+      VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+      VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
+  buffer_info = {output->buffer, 0, size};
+  return true;
+}
+
+bool VulkanRenderTargetCache::PublishNativeMemExport(
+    VkBuffer buffer, std::span<const draw_util::MemExportRange> ranges) {
+  auto global_lock = native_resolve_buffers_critical_region_.Acquire();
+  auto found = std::find_if(native_resolve_buffers_.begin(), native_resolve_buffers_.end(),
+                            [&](const auto& candidate) { return candidate->buffer == buffer; });
+  if (found == native_resolve_buffers_.end() || ranges.empty())
+    return false;
+  auto& output = **found;
+  for (const auto& range : ranges) {
+    uint64_t address = uint64_t(range.base_address_dwords) << 2;
+    if (!range.size_bytes || address < output.extent_start ||
+        address - output.extent_start >= output.extent_length ||
+        range.size_bytes > output.extent_length - (address - output.extent_start))
+      return false;
+  }
+  for (const auto& range : ranges)
+    if (!PrepareNativeResolveMemoryForWrite(range.base_address_dwords << 2, range.size_bytes,
+                                            &output, output.extent_start, output.extent_length))
+      return false;
+  // The new buffer already contains each overwritten page's preimage. Keep
+  // earlier per-page owners alive outside the write, and let the GPU write
+  // callback retire their replaced pages without materializing a mirror.
+  const auto* previous_publication = native_memexport_publishing_;
+  native_memexport_publishing_ = &output;
+  for (const auto& range : ranges)
+    output.shared_memory->RangeWrittenByGpu(range.base_address_dwords << 2, range.size_bytes);
+  native_memexport_publishing_ = previous_publication;
+  WatchNativeResolveBuffer(output);
+  output.pending_memory = output.valid;
+  return true;
+}
+
+std::string VulkanRenderTargetCache::DescribeNativeResolveBuffers(uint32_t address, uint32_t length,
+                                                                  bool scaled) {
+  std::string description;
+  auto global_lock = native_resolve_buffers_critical_region_.Acquire();
+  for (const auto& candidate : native_resolve_buffers_) {
+    if (candidate->scaled == scaled && candidate->extent_start < uint64_t(address) + length &&
+        address < uint64_t(candidate->extent_start) + candidate->extent_length) {
+      description +=
+          fmt::format(" [{:08X}+{:X} base {:08X}{}{}]", candidate->extent_start,
+                      candidate->extent_length, candidate->base, candidate->valid ? " valid" : "",
+                      candidate->pending_memory ? " pending" : "");
+    }
+  }
+  return description.empty() ? std::string(" none") : description;
+}
+
+bool VulkanRenderTargetCache::OverlapsLiveNativeResolveBuffer(uint32_t address, uint32_t length,
+                                                              bool scaled) {
+  if (!REXCVAR_GET(native_resolve_buffer_reuse)) {
+    return false;
+  }
+  auto global_lock = native_resolve_buffers_critical_region_.Acquire();
+  for (const auto& candidate : native_resolve_buffers_) {
+    // A buffer of only earlier resolves like this one is just replaced.
+    if ((candidate->valid || candidate->pending_memory) && candidate->scaled == scaled &&
+        candidate->extent_start < uint64_t(address) + length &&
+        address < uint64_t(candidate->extent_start) + candidate->extent_length &&
+        (candidate->shared || candidate->extent_start != address ||
+         candidate->extent_length != length)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool VulkanRenderTargetCache::IsInValidNativeResolveBuffer(uint32_t address, uint32_t length,
+                                                           uint32_t base, bool scaled) {
+  if (!REXCVAR_GET(native_resolve_buffer_reuse)) {
+    return false;
+  }
+  auto global_lock = native_resolve_buffers_critical_region_.Acquire();
+  const NativeResolveBuffer* allocation = FindNativeResolveBufferRange(address, length, scaled);
+  return allocation && allocation->base == base &&
+         (allocation->shared || allocation->extent_start != address ||
+          allocation->extent_length != length);
+}
+
+bool VulkanRenderTargetCache::CanUseNativeResolveBufferRange(uint32_t address, uint32_t length,
+                                                             bool scaled) {
+  auto global_lock = native_resolve_buffers_critical_region_.Acquire();
+  return FindNativeResolveBufferRange(address, length, scaled) != nullptr;
+}
+
+bool VulkanRenderTargetCache::UseNativeResolveBufferRange(uint32_t address, uint32_t length,
+                                                          VkDescriptorBufferInfo& buffer_info,
+                                                          bool scaled) {
+  bool found = false;
+  {
+    auto global_lock = native_resolve_buffers_critical_region_.Acquire();
+    if (NativeResolveBuffer* allocation = FindNativeResolveBufferRange(address, length, scaled)) {
+      uint64_t scale_area =
+          scaled ? uint64_t(draw_resolution_scale_x()) * draw_resolution_scale_y() : 1;
+      VkDeviceSize offset = VkDeviceSize(address - allocation->base) * scale_area;
+      buffer_info = {allocation->buffer, offset, VkDeviceSize(length) * scale_area};
+      allocation->last_submission = command_processor_.GetCurrentSubmission();
+      found = true;
+    }
+  }
+  if (!found) {
+    return false;
+  }
+  // Includes both the padding copy and the resolve's fragment writes. The
+  // buffer stays immutable until every submission using it has completed.
+  command_processor_.PushBufferMemoryBarrier(
+      buffer_info.buffer, buffer_info.offset, buffer_info.range, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+      VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
+  static uint64_t native_reads = 0;
+  if (++native_reads <= 8 || !(native_reads & 255)) {
+    REXGPU_INFO("[native-resolve-buffer-read] {} bytes at {:08X} ({})", length, address,
+                native_reads);
+  }
+  return true;
+}
+
+bool VulkanRenderTargetCache::EnsureNativeResolvePageWatch(VulkanSharedMemory& shared_memory) {
+  if (!native_resolve_page_watch_) {
+    native_resolve_page_shared_memory_ = &shared_memory;
+    native_resolve_page_watch_ = shared_memory.RegisterGlobalWatch(
+        [](const std::unique_lock<std::recursive_mutex>&, void* context, uint32_t first,
+           uint32_t last, bool invalidated_by_gpu) {
+          auto& cache = *static_cast<VulkanRenderTargetCache*>(context);
+          auto lock = cache.native_resolve_buffers_critical_region_.Acquire();
+          if (invalidated_by_gpu && cache.native_resolve_clearing_cache_)
+            return;
+          uint32_t page_size = uint32_t(rex::memory::page_size());
+          for (const auto& buffer : cache.native_resolve_buffers_) {
+            // Physical CPU writes do not change the separate higher-resolution
+            // resolve store. Preserve it like the existing scaled buffer; GPU
+            // writes still retire the superseded native scaled page versions.
+            if (!invalidated_by_gpu && buffer->scaled)
+              continue;
+            if (buffer->valid_pages.empty() || (!buffer->valid && !buffer->pending_memory) ||
+                last < buffer->extent_start ||
+                first >= uint64_t(buffer->extent_start) + buffer->extent_length)
+              continue;
+            uint32_t begin =
+                (std::max(first, buffer->extent_start) - buffer->extent_start) / page_size;
+            uint32_t end = uint32_t(std::min(uint64_t(last) + 1, uint64_t(buffer->extent_start) +
+                                                                     buffer->extent_length) -
+                                    1 - buffer->extent_start) /
+                               page_size +
+                           1;
+            std::fill(buffer->valid_pages.begin() + begin, buffer->valid_pages.begin() + end, 0);
+            buffer->valid = draw_util::AnyPageFlagSet(buffer->valid_pages);
+            if (buffer->pending_memory) {
+              buffer->pending_memory = buffer->shared_memory->IsAnyGpuWrittenPage(
+                  buffer->extent_start, buffer->valid_pages);
+            }
+          }
+        },
+        this);
+    if (!native_resolve_page_watch_)
+      return false;
+  }
+  return true;
+}
+
+void VulkanRenderTargetCache::RetireNativeResolveVersionsUnder(const NativeResolveBuffer& owner) {
+  // The caller holds the native resolve buffers' critical region. Like a GPU
+  // write over the owner's extent, without firing the shared memory's watches:
+  // the owner's initial copy took every older version's bytes there, so they
+  // are duplicates. Left valid, a scaled duplicate counted as live forever,
+  // and a game resolving a smaller image into the start of a larger one made
+  // a new full-size copy every frame until GPU memory ran out.
+  uint32_t page_size = uint32_t(rex::memory::page_size());
+  uint64_t owner_end = uint64_t(owner.extent_start) + owner.extent_length;
+  for (const auto& buffer : native_resolve_buffers_) {
+    if (buffer.get() == &owner || buffer->scaled != owner.scaled ||
+        buffer->valid_pages.empty() || (!buffer->valid && !buffer->pending_memory) ||
+        buffer->extent_start >= owner_end ||
+        owner.extent_start >= uint64_t(buffer->extent_start) + buffer->extent_length) {
+      continue;
+    }
+    uint64_t buffer_end = uint64_t(buffer->extent_start) + buffer->extent_length;
+    uint32_t begin =
+        (std::max(owner.extent_start, buffer->extent_start) - buffer->extent_start) / page_size;
+    uint32_t end = uint32_t((std::min(owner_end, buffer_end) - buffer->extent_start +
+                             page_size - 1) /
+                            page_size);
+    std::fill(buffer->valid_pages.begin() + begin, buffer->valid_pages.begin() + end, 0);
+    buffer->valid = draw_util::AnyPageFlagSet(buffer->valid_pages);
+    if (buffer->pending_memory) {
+      buffer->pending_memory =
+          buffer->shared_memory->IsAnyGpuWrittenPage(buffer->extent_start, buffer->valid_pages);
+    }
+  }
+}
+
+void VulkanRenderTargetCache::WatchNativeResolveBuffer(NativeResolveBuffer& allocation) {
+  // The caller holds the shared-memory critical region.
+  if (allocation.watch) {
+    allocation.shared_memory->UnwatchMemoryRange(allocation.watch);
+    allocation.watch = nullptr;
+  }
+  // Resource-local resolves own complete tracked pages. A CPU or GPU write
+  // retires only its pages, leaving every untouched native version readable.
+  uint32_t page_size = uint32_t(rex::memory::page_size());
+  if (allocation.valid_pages.empty() &&
+      !((allocation.extent_start | allocation.extent_length) & (page_size - 1)) &&
+      EnsureNativeResolvePageWatch(*allocation.shared_memory))
+    allocation.valid_pages.resize(allocation.extent_length / page_size);
+  if (!allocation.valid_pages.empty()) {
+    if (allocation.scaled) {
+      std::fill(allocation.valid_pages.begin(), allocation.valid_pages.end(), uint8_t(1));
+    } else {
+      [[maybe_unused]] const bool copied = allocation.shared_memory->GetGpuWrittenPages(
+          allocation.extent_start, allocation.valid_pages);
+      assert_true(copied);
+    }
+    allocation.valid = draw_util::AnyPageFlagSet(allocation.valid_pages);
+    return;
+  }
+  allocation.watch = allocation.shared_memory->WatchMemoryRange(
+      allocation.extent_start, allocation.extent_length,
+      [](const std::unique_lock<std::recursive_mutex>&, void* context, void* data, uint64_t,
+         bool invalidated_by_gpu) {
+        auto& buffer = *static_cast<NativeResolveBuffer*>(data);
+        auto& cache = *static_cast<VulkanRenderTargetCache*>(context);
+        if (invalidated_by_gpu && cache.native_resolve_clearing_cache_) {
+          buffer.watch = nullptr;
+          return;
+        }
+        if (SharedMemory::CensusEnabled() && RtDebugLogActive()) {
+          REXGPU_INFO("[rt-debug] native resolve buffer {:08X}+{:X} invalidated by the {}",
+                      buffer.extent_start, buffer.extent_length,
+                      invalidated_by_gpu ? "GPU" : "CPU");
+        }
+        buffer.valid = false;
+        // CPU writes leave other GPU-owned pages pending. GPU writes have
+        // already preserved partially overwritten versions before firing this
+        // watch, so the old pending version can be discarded.
+        if (invalidated_by_gpu) {
+          buffer.pending_memory = false;
+        }
+        buffer.watch = nullptr;
+      },
+      this, &allocation, 0);
+  allocation.valid = allocation.watch != nullptr;
+}
+
+bool VulkanRenderTargetCache::WriteBackNativeResolveBuffer(NativeResolveBuffer& allocation) {
+  auto retained_lock = native_resolve_buffers_critical_region_.Acquire();
+  uint32_t address, length, base;
+  {
+    auto global_lock = native_resolve_buffers_critical_region_.Acquire();
+    if (!allocation.pending_memory) {
+      return true;
+    }
+    address = allocation.extent_start;
+    length = allocation.extent_length;
+    base = allocation.base;
+  }
+  uint64_t scale_area =
+      allocation.scaled ? uint64_t(draw_resolution_scale_x()) * draw_resolution_scale_y() : 1;
+  std::vector<VkBufferCopy> regions;
+  VkDeviceSize copy_bytes = 0;
+  {
+    auto global_lock = native_resolve_buffers_critical_region_.Acquire();
+    if (!allocation.pending_memory) {
+      return true;
+    }
+    if (allocation.valid && allocation.valid_pages.empty()) {
+      regions.push_back({VkDeviceSize(address - base) * scale_area,
+                         VkDeviceSize(address) * scale_area, VkDeviceSize(length) * scale_area});
+    } else {
+      // A CPU write invalidates the direct resource, not every GPU-written
+      // page in it. RequestRange below uploads the changed CPU pages. Preserve
+      // only pages still owned by the GPU so the old resolve can't overwrite
+      // those uploads, including partially covered first and last pages.
+      uint32_t page_size = uint32_t(rex::memory::page_size());
+      uint32_t end = address + length;
+      for (uint32_t cursor = address; cursor < end;) {
+        uint32_t next = std::min(end, (cursor & ~(page_size - 1)) + page_size);
+        bool owned = allocation.valid_pages.empty() ||
+                     allocation.valid_pages[(cursor - allocation.extent_start) / page_size];
+        if (owned && allocation.shared_memory->IsRangeGpuWritten(cursor, next - cursor)) {
+          VkDeviceSize destination = VkDeviceSize(cursor) * scale_area;
+          VkDeviceSize size = VkDeviceSize(next - cursor) * scale_area;
+          if (!regions.empty() && regions.back().dstOffset + regions.back().size == destination) {
+            regions.back().size += size;
+          } else {
+            regions.push_back({VkDeviceSize(cursor - base) * scale_area, destination, size});
+          }
+        }
+        cursor = next;
+      }
+    }
+    allocation.pending_memory = false;
+    if (regions.empty()) {
+      return true;
+    }
+    allocation.last_submission = command_processor_.GetCurrentSubmission();
+  }
+  VkBuffer mirror;
+  if (allocation.scaled) {
+    if (!allocation.texture_cache->CommitScaledResolveRange(address, length)) {
+      allocation.pending_memory = true;
+      return false;
+    }
+    mirror = allocation.texture_cache->scaled_resolve_buffer();
+  } else {
+    if (!allocation.shared_memory->RequestRange(address, length)) {
+      allocation.pending_memory = true;
+      return false;
+    }
+    mirror = allocation.shared_memory->buffer();
+  }
+  for (const auto& region : regions) {
+    copy_bytes += region.size;
+  }
+  command_processor_.PushBufferMemoryBarrier(
+      allocation.buffer, VkDeviceSize(address - base) * scale_area,
+      VkDeviceSize(length) * scale_area, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+      VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
+  if (allocation.scaled) {
+    allocation.texture_cache->UseScaledResolveBufferForWrite(VkDeviceSize(address) * scale_area,
+                                                             VkDeviceSize(length) * scale_area);
+  } else {
+    allocation.shared_memory->Use(VulkanSharedMemory::Usage::kTransferDestination,
+                                  std::make_pair(address, length));
+  }
+  command_processor_.SubmitBarriers(true);
+  command_processor_.deferred_command_buffer().CmdVkCopyBuffer(
+      allocation.buffer, mirror, uint32_t(regions.size()), regions.data());
+  if (SharedMemory::CensusEnabled()) {
+    const void* trigger = SharedMemory::CensusTrigger();
+    SharedMemory::CensusRecord(trigger ? trigger : __builtin_return_address(0),
+                               allocation.scaled ? SharedMemory::kCensusKindScaledWriteBack
+                                                 : SharedMemory::kCensusKindWriteBack,
+                               copy_bytes);
+  }
+  static uint64_t writebacks = 0;
+  if (++writebacks <= 8 || !(writebacks & 255)) {
+    REXGPU_INFO("[native-resolve-buffer-writeback] {} bytes at {:08X}, scaled={} ({})", copy_bytes,
+                address, allocation.scaled, writebacks);
+  }
+  return true;
+}
+
+bool VulkanRenderTargetCache::FlushNativeResolveMemory(uint32_t address, uint32_t length,
+                                                       bool scaled) {
+  if (!REXCVAR_GET(native_resolve_buffer_lazy_memory) || native_resolve_memory_flushing_) {
+    return true;
+  }
+  if (!length || address >= SharedMemory::kBufferSize) {
+    return true;
+  }
+  uint64_t end = uint64_t(address) + std::min(length, SharedMemory::kBufferSize - address);
+  if (!scaled && native_memexport_publishing_ &&
+      address >= native_memexport_publishing_->extent_start &&
+      end <= uint64_t(native_memexport_publishing_->extent_start) +
+                 native_memexport_publishing_->extent_length)
+    return true;
+  native_resolve_memory_flushing_ = true;
+  bool result = true;
+  for (const auto& allocation : native_resolve_buffers_) {
+    bool overlaps;
+    {
+      auto global_lock = native_resolve_buffers_critical_region_.Acquire();
+      overlaps = allocation->pending_memory && allocation->scaled == scaled &&
+                 address < uint64_t(allocation->extent_start) + allocation->extent_length &&
+                 allocation->extent_start < end;
+    }
+    if (overlaps && !WriteBackNativeResolveBuffer(*allocation)) {
+      result = false;
+      break;
+    }
+  }
+  native_resolve_memory_flushing_ = false;
+  return result;
+}
+
+bool VulkanRenderTargetCache::PrepareNativeResolveMemoryForWrite(
+    uint32_t address, uint32_t length, const NativeResolveBuffer* writing_into,
+    uint32_t preserved_address, uint32_t preserved_length) {
+  if (!REXCVAR_GET(native_resolve_buffer_lazy_memory) || native_resolve_memory_flushing_) {
+    return true;
+  }
+  // An input copy has already preserved the old bytes within this extent.
+  // Fully replaced versions need no mirror copy. Partial overlaps preserve
+  // the old version outside this write before its watch is invalidated.
+  uint64_t end = uint64_t(address) + length;
+  uint64_t preserved_end = uint64_t(preserved_address) + preserved_length;
+  native_resolve_memory_flushing_ = true;
+  bool result = true;
+  for (const auto& allocation : native_resolve_buffers_) {
+    bool overlaps = false;
+    {
+      auto global_lock = native_resolve_buffers_critical_region_.Acquire();
+      if (allocation.get() == writing_into) {
+        // It keeps its data outside the write itself. Not pending until the
+        // resolve is done, so marking the range as GPU-written doesn't copy
+        // it to the mirror either.
+        allocation->pending_memory = false;
+        continue;
+      }
+      if (allocation->pending_memory &&
+          address < uint64_t(allocation->extent_start) + allocation->extent_length &&
+          allocation->extent_start < end) {
+        uint64_t allocation_end = uint64_t(allocation->extent_start) + allocation->extent_length;
+        if ((address <= allocation->extent_start && end >= allocation_end) ||
+            (allocation->valid && preserved_length &&
+             (!writing_into || allocation->scaled == writing_into->scaled) &&
+             preserved_address <= allocation->extent_start && preserved_end >= allocation_end)) {
+          allocation->pending_memory = false;
+        } else if (!allocation->valid_pages.empty()) {
+          // Uncopied pages stay with their old owner. A fully preserved version
+          // above can retire even if this draw only rewrites a few of its pages.
+          // Keeping every duplicate pending would exhaust the native pool.
+          continue;
+        } else {
+          overlaps = true;
+        }
+      }
+    }
+    if (overlaps && !WriteBackNativeResolveBuffer(*allocation)) {
+      result = false;
+      break;
+    }
+  }
+  native_resolve_memory_flushing_ = false;
+  return result;
+}
+
+bool VulkanRenderTargetCache::UploadGuestMemoryToBuffer(uint32_t address, uint32_t length,
+                                                        VkBuffer buffer, VkDeviceSize offset,
+                                                        const uint8_t* snapshot) {
+  const uint8_t* source = snapshot ? snapshot : memory_.TranslatePhysical<const uint8_t*>(address);
+  if (!source) {
+    return false;
+  }
+  if (!native_resolve_upload_pool_) {
+    native_resolve_upload_pool_ = std::make_unique<ui::vulkan::VulkanUploadBufferPool>(
+        command_processor_.GetVulkanDevice(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+  }
+  DeferredCommandBuffer& command_buffer = command_processor_.deferred_command_buffer();
+  uint64_t submission = command_processor_.GetCurrentSubmission();
+  while (length) {
+    VkBuffer upload_buffer;
+    VkDeviceSize upload_offset, upload_size;
+    uint8_t* mapping = native_resolve_upload_pool_->RequestPartial(
+        submission, length, 4, upload_buffer, upload_offset, upload_size);
+    if (!mapping) {
+      return false;
+    }
+    std::memcpy(mapping, source, size_t(upload_size));
+    trace_writer_.WriteMemoryRead(address, uint32_t(upload_size), mapping);
+    VkBufferCopy region = {upload_offset, offset, upload_size};
+    command_buffer.CmdVkCopyBuffer(upload_buffer, buffer, 1, &region);
+    source += upload_size;
+    address += uint32_t(upload_size);
+    offset += upload_size;
+    length -= uint32_t(upload_size);
+  }
+  return true;
+}
+
+bool VulkanRenderTargetCache::TryNativeResolveBuffer(const draw_util::ResolveInfo& resolve_info,
+                                                     const NativeResolvePlan& plan,
+                                                     VulkanSharedMemory& shared_memory,
+                                                     VulkanTextureCache& texture_cache,
+                                                     bool source_original_resolution) {
+  if (!REXCVAR_GET(native_resolve_buffers) || GetPath() != Path::kHostRenderTargets ||
+      !native_resolve_shared_memory_binding_count_) {
+    return false;
+  }
+  uint32_t extent_start = resolve_info.copy_dest_extent_start;
+  uint32_t extent_length = resolve_info.copy_dest_extent_length;
+  uint64_t extent_end = uint64_t(extent_start) + extent_length;
+  if (!extent_length || ((plan.dest_base | extent_start | extent_length) & 3) ||
+      extent_start < plan.dest_base || extent_end > SharedMemory::kBufferSize) {
+    return false;
+  }
+  // The shader retains the tiled surface coordinates, with the physical base
+  // removed. Keep the allocation in the first descriptor array element even
+  // on devices that split the guest memory mirror into several descriptors.
+  bool scaled = (plan.memory_flags & kNativeResolveFlagMemoryScaled) != 0;
+  uint64_t scale_area =
+      scaled ? uint64_t(draw_resolution_scale_x()) * draw_resolution_scale_y() : 1;
+  bool lazy_memory =
+      REXCVAR_GET(native_resolve_buffer_lazy_memory) && REXCVAR_GET(native_resolve_buffer_reads);
+  uint32_t buffer_base = extent_start;
+  if (lazy_memory && REXCVAR_GET(native_resolve_buffer_reuse)) {
+    auto global_lock = native_resolve_buffers_critical_region_.Acquire();
+    // A write may straddle earlier native allocations. Keep their untouched
+    // bytes in the replacement allocation before the write invalidates their
+    // watches, rather than copying them through the global memory mirror.
+    for (const auto& candidate : native_resolve_buffers_) {
+      if (candidate->valid && candidate->scaled == scaled &&
+          candidate->extent_start < uint64_t(resolve_info.copy_dest_extent_start) +
+                                        resolve_info.copy_dest_extent_length &&
+          resolve_info.copy_dest_extent_start <
+              uint64_t(candidate->extent_start) + candidate->extent_length) {
+        extent_start = std::min(extent_start, candidate->extent_start);
+        extent_end =
+            std::max(extent_end, uint64_t(candidate->extent_start) + candidate->extent_length);
+      }
+    }
+    extent_length = uint32_t(extent_end - extent_start);
+    buffer_base = extent_start;
+  }
+  if (lazy_memory) {
+    uint32_t page_mask = uint32_t(rex::memory::page_size()) - 1;
+    extent_start &= ~page_mask;
+    extent_end = (extent_end + page_mask) & ~uint64_t(page_mask);
+    extent_length = uint32_t(extent_end - extent_start);
+    buffer_base = extent_start;
+  }
+  VkDeviceSize buffer_size = (extent_end - buffer_base) * scale_area;
+  const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+  if (buffer_size > vulkan_device->properties().maxStorageBufferRange ||
+      buffer_size > SharedMemory::kBufferSize / native_resolve_shared_memory_binding_count_) {
+    return false;
+  }
+  VkDescriptorBufferInfo initial_native_info;
+  bool native_initial = lazy_memory && UseNativeResolveBufferRange(extent_start, extent_length,
+                                                                   initial_native_info, scaled);
+  // Memory no GPU work has written (whole pages, so no mirror page is left
+  // partly unloaded): the bytes around the drawn rectangle are the guest
+  // memory's, or, scaled, where nothing has them at the higher resolution,
+  // zero - none of them from the mirror.
+  uint32_t page_mask = uint32_t(rex::memory::page_size()) - 1;
+  bool fresh_initial = !native_initial && lazy_memory &&
+                       REXCVAR_GET(native_resolve_fresh_initial) &&
+                       !((extent_start | extent_length) & page_mask) &&
+                       !shared_memory.IsRangeGpuWritten(extent_start, extent_length);
+  // Otherwise, earlier native results only partly covering the extent (a
+  // resolve larger than the last one there, for instance), with the rest
+  // fresh memory: assembled from them, also without the mirror.
+  std::vector<ComposedSource> composed_initial;
+  if (!native_initial && !fresh_initial && lazy_memory &&
+      REXCVAR_GET(native_resolve_fresh_initial) && !((extent_start | extent_length) & page_mask)) {
+    auto global_lock = native_resolve_buffers_critical_region_.Acquire();
+    if (GetComposedNativeResolveSources(extent_start, extent_length, scaled, shared_memory,
+                                        composed_initial)) {
+      // Not to be recycled for this resolve's own buffer.
+      for (const ComposedSource& source : composed_initial) {
+        if (source.buffer) {
+          source.buffer->last_submission = command_processor_.GetCurrentSubmission();
+        }
+      }
+    } else {
+      composed_initial.clear();
+    }
+  }
+  if (!native_initial && !fresh_initial && composed_initial.empty() &&
+      SharedMemory::CensusEnabled()) {
+    // Diagnostics: where the initial contents of resolves still come from the
+    // mirror, and what native data overlaps them.
+    static uint32_t logged = 0;
+    if (logged < 64) {
+      ++logged;
+      uint32_t overlapping = 0, overlapping_valid = 0;
+      {
+        auto global_lock = native_resolve_buffers_critical_region_.Acquire();
+        for (const auto& candidate : native_resolve_buffers_) {
+          if (candidate->scaled == scaled && candidate->extent_start < extent_end &&
+              extent_start < uint64_t(candidate->extent_start) + candidate->extent_length) {
+            ++overlapping;
+            overlapping_valid += uint32_t(candidate->valid);
+          }
+        }
+      }
+      REXGPU_INFO(
+          "[mirror-resolve-initial] {:08X}+{:X} base {:08X} scaled={} GPU-written {} overlapping "
+          "native buffers {} ({} valid)",
+          extent_start, extent_length, plan.dest_base, scaled,
+          shared_memory.IsRangeGpuWritten(extent_start, extent_length), overlapping,
+          overlapping_valid);
+    }
+  }
+  VkBuffer mirror;
+  if (scaled) {
+    if (!native_initial && !fresh_initial && composed_initial.empty() &&
+        !texture_cache.CommitScaledResolveRange(buffer_base, uint32_t(extent_end - buffer_base))) {
+      return false;
+    }
+    mirror = texture_cache.scaled_resolve_buffer();
+  } else {
+    mirror = VK_NULL_HANDLE;
+    if (!native_initial && !fresh_initial && composed_initial.empty()) {
+      if (!shared_memory.RequestRange(extent_start, extent_length)) {
+        return false;
+      }
+      mirror = shared_memory.buffer();
+    }
+  }
+  NativeResolveBuffer* allocation = nullptr;
+  // The extent the buffer covers after this resolve: a reused buffer keeps its
+  // own, which may be larger than this resolve's (a smaller resolve to the
+  // same base is written into the buffer of a larger one, which keeps the
+  // rest of the larger one's data without any copies).
+  uint32_t buffer_extent_start = extent_start;
+  uint32_t buffer_extent_length = extent_length;
+  if (lazy_memory && native_initial && REXCVAR_GET(native_resolve_buffer_reuse)) {
+    auto global_lock = native_resolve_buffers_critical_region_.Acquire();
+    for (const auto& candidate : native_resolve_buffers_) {
+      if (candidate.use_count() == 1 && candidate->valid &&
+          (candidate->valid_pages.empty() || draw_util::AllPageFlagsSet(candidate->valid_pages)) &&
+          candidate->buffer == initial_native_info.buffer && candidate->base <= extent_start &&
+          candidate->extent_start <= extent_start &&
+          extent_end <= uint64_t(candidate->extent_start) + candidate->extent_length &&
+          candidate->scaled == scaled) {
+        allocation = candidate.get();
+        buffer_base = candidate->base;
+        buffer_size = (extent_end - buffer_base) * scale_area;
+        buffer_extent_start = candidate->extent_start;
+        buffer_extent_length = candidate->extent_length;
+        break;
+      }
+    }
+  }
+  bool reusing = allocation != nullptr;
+  bool padding_fresh = scaled && fresh_initial;
+  if (reusing && allocation->padding_fresh && allocation->resolve_base == plan.dest_base &&
+      allocation->resolve_pitch == plan.dest_pitch_texels &&
+      allocation->resolve_flags == plan.memory_flags && plan.x0 <= allocation->x0 &&
+      plan.y0 <= allocation->y0 && plan.x1 >= allocation->x1 && plan.y1 >= allocation->y1) {
+    padding_fresh = true;
+  }
+  if (!allocation) {
+    allocation = AcquireNativeResolveBuffer(buffer_size);
+  }
+  if (RtDebugLogActive()) {
+    REXGPU_INFO("[rt-debug] native resolve buffer for {:08X}+{:X}: {}{}", extent_start,
+                extent_length,
+                reusing ? "reusing the buffer of "
+                : native_initial            ? "new, from the buffer of "
+                : fresh_initial             ? "new, fresh memory"
+                : !composed_initial.empty() ? "new, assembled from native buffers"
+                                            : "new, from the mirror",
+                reusing || native_initial
+                    ? fmt::format("{:08X}+{:X}", buffer_extent_start, buffer_extent_length)
+                    : std::string());
+  }
+  if (!allocation) {
+    return false;
+  }
+  VkDescriptorSet descriptor_set = command_processor_.AllocateSingleTransientDescriptor(
+      VulkanCommandProcessor::SingleTransientDescriptorLayout::kStorageBufferNativeVertexStreams);
+  if (descriptor_set == VK_NULL_HANDLE) {
+    return false;
+  }
+  std::array<VkDescriptorBufferInfo, 4> buffer_infos;
+  assert_true(native_resolve_shared_memory_binding_count_ <= buffer_infos.size());
+  for (uint32_t i = 0; i < native_resolve_shared_memory_binding_count_; ++i) {
+    buffer_infos[i] = {allocation->buffer, 0, buffer_size};
+  }
+  VkWriteDescriptorSet descriptor_write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+  descriptor_write.dstSet = descriptor_set;
+  descriptor_write.dstBinding = 0;
+  descriptor_write.descriptorCount = native_resolve_shared_memory_binding_count_;
+  descriptor_write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  descriptor_write.pBufferInfo = buffer_infos.data();
+  vulkan_device->functions().vkUpdateDescriptorSets(vulkan_device->device(), 1, &descriptor_write,
+                                                    0, nullptr);
+
+  // A tiled extent includes padding outside the drawn rectangle. Preserve it,
+  // rather than overwriting adjacent contents when copying the result back.
+  DeferredCommandBuffer& command_buffer = command_processor_.deferred_command_buffer();
+  VkBufferCopy copy_region = {};
+  copy_region.srcOffset = VkDeviceSize(extent_start) * scale_area;
+  copy_region.dstOffset = VkDeviceSize(extent_start - buffer_base) * scale_area;
+  copy_region.size = VkDeviceSize(extent_length) * scale_area;
+  VkBuffer initial_buffer = mirror;
+  if (reusing) {
+    // These bytes are written by GPU commands, never mapped CPU writes. A
+    // dependency orders earlier submissions and texture loads before this
+    // resolve; padding remains intact without copying the buffer to itself.
+    command_processor_.PushBufferMemoryBarrier(
+        allocation->buffer, 0, buffer_size, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED,
+        VK_QUEUE_FAMILY_IGNORED, false);
+  } else if (native_initial) {
+    initial_buffer = initial_native_info.buffer;
+    copy_region.srcOffset = initial_native_info.offset;
+    command_processor_.PushBufferMemoryBarrier(
+        initial_buffer, initial_native_info.offset, initial_native_info.range,
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_QUEUE_FAMILY_IGNORED,
+        VK_QUEUE_FAMILY_IGNORED, false);
+  } else if (!composed_initial.empty()) {
+    command_processor_.PushBufferMemoryBarrier(
+        allocation->buffer, copy_region.dstOffset, copy_region.size,
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
+    if (!RecordComposedNativeResolveRange(composed_initial, extent_start, scaled, shared_memory,
+                                          allocation->buffer, copy_region.dstOffset)) {
+      return false;
+    }
+    initial_buffer = VK_NULL_HANDLE;
+  } else if (fresh_initial) {
+    // The buffer may still be read by earlier submissions' commands.
+    command_processor_.PushBufferMemoryBarrier(
+        allocation->buffer, copy_region.dstOffset, copy_region.size,
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
+    command_processor_.SubmitBarriers(true);
+    if (scaled) {
+      command_buffer.CmdVkFillBuffer(allocation->buffer, copy_region.dstOffset,
+                                     copy_region.size, 0);
+    } else if (!UploadGuestMemoryToBuffer(extent_start, extent_length, allocation->buffer,
+                                          copy_region.dstOffset)) {
+      return false;
+    }
+    initial_buffer = VK_NULL_HANDLE;
+  } else if (scaled) {
+    texture_cache.UseScaledResolveBufferForRead(std::make_pair(extent_start, extent_length));
+  } else {
+    shared_memory.Use(VulkanSharedMemory::Usage::kRead, {},
+                      std::make_pair(extent_start, extent_length));
+  }
+  if (!reusing) {
+    command_processor_.SubmitBarriers(true);
+    if (initial_buffer != VK_NULL_HANDLE) {
+      command_buffer.CmdVkCopyBuffer(initial_buffer, allocation->buffer, 1, &copy_region);
+    }
+    command_processor_.PushBufferMemoryBarrier(
+        allocation->buffer, 0, buffer_size, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED,
+        VK_QUEUE_FAMILY_IGNORED, false);
+  }
+  if (!PrepareNativeResolveMemoryForWrite(
+          resolve_info.copy_dest_extent_start, resolve_info.copy_dest_extent_length,
+          reusing ? allocation : nullptr, extent_start, extent_length)) {
+    return false;
+  }
+  {
+    // Arm the new watch in the same critical region that invalidates earlier
+    // snapshots. A CPU write between the resolve and a texture load must never
+    // make that load reuse old GPU bytes.
+    auto global_lock = native_resolve_buffers_critical_region_.Acquire();
+    texture_cache.MarkRangeAsResolved(resolve_info.copy_dest_extent_start,
+                                      resolve_info.copy_dest_extent_length,
+                                      source_original_resolution);
+    allocation->base = buffer_base;
+    // Composing a larger extent also preserves earlier resolves of other
+    // extents. Keep that ownership after the composition: a later resolve of
+    // this exact extent must not switch to texture-only storage and discard
+    // the smaller resolves' backing bytes.
+    bool composed_extents = std::any_of(
+        composed_initial.begin(), composed_initial.end(), [&](const ComposedSource& source) {
+          return source.buffer &&
+                 (source.buffer->shared || source.buffer->extent_start != extent_start ||
+                  source.buffer->extent_length != extent_length);
+        });
+    allocation->shared = composed_extents ||
+                         buffer_extent_start != resolve_info.copy_dest_extent_start ||
+                         buffer_extent_length != resolve_info.copy_dest_extent_length ||
+                         (reusing && (allocation->shared || buffer_extent_start != extent_start ||
+                                      buffer_extent_length != extent_length));
+    if (allocation->shared) {
+      multi_extent_resolve_bases_.insert(plan.dest_base);
+    }
+    allocation->padding_fresh = padding_fresh && !allocation->shared;
+    allocation->resolve_base = plan.dest_base;
+    allocation->resolve_pitch = plan.dest_pitch_texels;
+    allocation->resolve_flags = plan.memory_flags;
+    allocation->x0 = plan.x0;
+    allocation->y0 = plan.y0;
+    allocation->x1 = plan.x1;
+    allocation->y1 = plan.y1;
+    allocation->extent_start = buffer_extent_start;
+    allocation->extent_length = buffer_extent_length;
+    allocation->scaled = scaled;
+    allocation->shared_memory = &shared_memory;
+    allocation->texture_cache = &texture_cache;
+    WatchNativeResolveBuffer(*allocation);
+    // Started from the newest bytes of its whole extent: earlier versions there
+    // are superseded, even the parts this resolve itself doesn't write.
+    if (!reusing && allocation->valid && !allocation->valid_pages.empty()) {
+      RetireNativeResolveVersionsUnder(*allocation);
+    }
+  }
+  PerformNativeResolve(texture_cache, plan, true, descriptor_set, VK_NULL_HANDLE,
+                       scaled ? ((buffer_base >> 2) - (plan.dest_base >> 2)) * uint32_t(scale_area)
+                              : buffer_base >> 2);
+
+  {
+    auto global_lock = native_resolve_buffers_critical_region_.Acquire();
+    lazy_memory = lazy_memory && allocation->valid;
+    allocation->pending_memory = lazy_memory;
+  }
+  if (lazy_memory) {
+    static uint64_t deferred = 0;
+    if (++deferred <= 8 || !(deferred & 255)) {
+      REXGPU_INFO("[native-resolve-buffer-deferred] {} bytes at {:08X}, scaled={} ({})",
+                  VkDeviceSize(extent_length) * scale_area, extent_start, scaled, deferred);
+    }
+    if (reusing) {
+      static uint64_t reused = 0;
+      if (++reused <= 8 || !(reused & 255)) {
+        REXGPU_INFO("[native-resolve-buffer-reuse] {} bytes at {:08X} ({})", extent_length,
+                    extent_start, reused);
+      }
+    }
+    return true;
+  }
+
+  // Both the untouched padding and the resolved texels are copied back. The
+  // transfer reads therefore depend on the original copy and the draw writes.
+  command_processor_.PushBufferMemoryBarrier(
+      allocation->buffer, 0, buffer_size,
+      VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+      VK_ACCESS_TRANSFER_READ_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
+  if (scaled) {
+    if (!texture_cache.CommitScaledResolveRange(buffer_base, uint32_t(extent_end - buffer_base))) {
+      return false;
+    }
+    // Possibly only created now.
+    mirror = texture_cache.scaled_resolve_buffer();
+    texture_cache.UseScaledResolveBufferForWrite(VkDeviceSize(extent_start) * scale_area,
+                                                 VkDeviceSize(extent_length) * scale_area);
+  } else {
+    shared_memory.Use(VulkanSharedMemory::Usage::kTransferDestination,
+                      std::make_pair(extent_start, extent_length));
+    mirror = shared_memory.buffer();
+  }
+  command_processor_.SubmitBarriers(true);
+  copy_region.srcOffset = VkDeviceSize(extent_start - buffer_base) * scale_area;
+  copy_region.dstOffset = VkDeviceSize(extent_start) * scale_area;
+  command_buffer.CmdVkCopyBuffer(allocation->buffer, mirror, 1, &copy_region);
+  static uint64_t resolve_buffers = 0;
+  if (++resolve_buffers <= 8 || !(resolve_buffers & 255)) {
+    REXGPU_INFO(
+        "[native-resolve-buffer] {} bytes at {:08X}, {} bytes allocated, scaled={}, "
+        "compatibility copy-back ({})",
+        extent_length, extent_start, buffer_size, scaled, resolve_buffers);
+  }
+  return true;
+}
+
+bool VulkanRenderTargetCache::TryNativeResolveImageCopy(VulkanTextureCache& texture_cache,
+                                                        const NativeResolvePlan& plan) {
+  if (!REXCVAR_GET(native_resolve_image_copies) || plan.memory_only ||
+      plan.shader != NativeResolveShader::kColorUnorm || (plan.source_layout & 0x80000003u) ||
+      plan.x0 >= plan.x1 || plan.y0 >= plan.y1 ||
+      (plan.flags & ~kNativeResolveFlagSwapRedBlue)) {
+    return false;
+  }
+  VulkanRenderTarget& source = *plan.source;
+  RenderTargetKey key = source.key();
+  if (key.is_depth || key.msaa_samples != xenos::MsaaSamples::k1X) {
+    return false;
+  }
+  VkFormat format = GetColorVulkanFormat(key.GetColorFormat());
+  uint32_t source_height = source.tile_rows() * xenos::kEdramTileHeightSamples;
+  // Partial writes retain the untouched pixels. Their image-wide channel
+  // interpretation must already agree; only a full replacement can change it.
+  const bool swapped = (plan.flags & kNativeResolveFlagSwapRedBlue) != 0;
+  std::array<draw_util::NativeResolveImageCopyRegion, VulkanTextureCache::kMaxNativeResolveTargets>
+      regions;
+  for (uint32_t i = 0; i < plan.target_count; ++i) {
+    const auto& target = plan.targets[i];
+    if (!target.texture || target.format != format ||
+        texture_cache.GetTextureImage(target.texture) == source.image()) {
+      return false;
+    }
+    regions[i] = draw_util::GetNativeResolveImageCopyRegion(
+        plan.x0, plan.y0, plan.x1, plan.y1, target.width, target.height, key.GetWidth(),
+        source_height, GetRenderTargetScaleX(key), GetRenderTargetScaleY(key),
+        texture_cache.IsTextureContentRedBlueSwapped(target.texture), swapped);
+    if (!regions[i]) {
+      return false;
+    }
+  }
+  command_processor_.EndRenderPass();
+  command_processor_.PushImageMemoryBarrier(
+      source.image(), ui::vulkan::util::InitializeSubresourceRange(), source.current_stage_mask(),
+      VK_PIPELINE_STAGE_TRANSFER_BIT, source.current_access_mask(), VK_ACCESS_TRANSFER_READ_BIT,
+      source.current_layout(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+  source.SetUsage(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                  VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+  for (uint32_t i = 0; i < plan.target_count; ++i) {
+    texture_cache.BeginNativeResolveWrite(plan.targets[i], true);
+  }
+  command_processor_.SubmitBarriers(true);
+  auto& command_buffer = command_processor_.deferred_command_buffer();
+  bool debug_reload = REXCVAR_GET(native_resolve_debug_reload);
+  for (uint32_t i = 0; i < plan.target_count; ++i) {
+    const auto& target = plan.targets[i];
+    VkImageCopy copy = {};
+    copy.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    copy.srcSubresource.layerCount = 1;
+    copy.dstSubresource = copy.srcSubresource;
+    const auto& region = regions[i];
+    copy.srcOffset = {int32_t(region.x), int32_t(region.y), 0};
+    copy.dstOffset = copy.srcOffset;
+    copy.extent = {region.width, region.height, 1};
+    CountNativeSnapshot(kImageCopiesResolve);
+    command_buffer.CmdVkCopyImage(source.image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                  texture_cache.GetTextureImage(target.texture),
+                                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    texture_cache.SetTextureContentRedBlueSwapped(target.texture, swapped);
+    if (!debug_reload) {
+      texture_cache.EndNativeResolveWrite(target);
+    }
+  }
+  native_resolve_texture_write_count_ += plan.target_count;
+  static thread_local uint64_t copied = 0;
+  if (++copied <= 8 || !(copied & 4095)) {
+    REXGPU_INFO("[native-resolve-image-copy] {} resolves copied into separate images", copied);
+  }
+  if (RtDebugLogActive()) {
+    REXGPU_INFO("[rt-debug] native resolve copied {} separate texture images", plan.target_count);
+  }
+  return true;
+}
+
 void VulkanRenderTargetCache::PerformNativeResolve(VulkanTextureCache& texture_cache,
-                                                   const NativeResolvePlan& plan,
-                                                   bool write_memory,
+                                                   const NativeResolvePlan& plan, bool write_memory,
                                                    VkDescriptorSet scaled_memory_descriptor_set,
-                                                   VkDescriptorSet stencil_capture_descriptor_set) {
+                                                   VkDescriptorSet stencil_capture_descriptor_set,
+                                                   uint32_t memory_base_dwords) {
   if (!plan.source || !plan.target_count) {
     return;
   }
@@ -9335,6 +12614,12 @@ void VulkanRenderTargetCache::PerformNativeResolve(VulkanTextureCache& texture_c
             uint32_t(plan.targets[0].format));
   } else {
     gpu_profiler.Mark(command_buffer, VulkanGpuProfiler::Category::kNativeResolve);
+  }
+
+  if (!write_memory && stencil_capture_descriptor_set == VK_NULL_HANDLE &&
+      TryNativeResolveImageCopy(texture_cache, plan)) {
+    gpu_profiler.Mark(command_buffer, VulkanGpuProfiler::Category::kResolve);
+    return;
   }
 
   // Usually already readable after being dumped for the resolve.
@@ -9374,6 +12659,14 @@ void VulkanRenderTargetCache::PerformNativeResolve(VulkanTextureCache& texture_c
   constants.packing = plan.packing;
   constants.dest_base_dwords = plan.dest_base >> 2;
   constants.dest_pitch_texels = plan.dest_pitch_texels;
+  constants.memory_base_dwords = memory_base_dwords;
+  constants.dest_height_texels = plan.dest_height_texels;
+  constants.dest_slice = plan.dest_slice;
+  constants.exp_bias = plan.exp_bias;
+  constants.sample_select = plan.sample_select;
+  constants.sample_map = plan.sample_map;
+  constants.source_layout = plan.source_layout;
+  constants.destination_packing = plan.destination_packing;
   {
     uint32_t scale_x = GetRenderTargetScaleX(source.key());
     uint32_t scale_y = GetRenderTargetScaleY(source.key());
@@ -9431,6 +12724,10 @@ void VulkanRenderTargetCache::PerformNativeResolve(VulkanTextureCache& texture_c
                                            uint32_t(rex::countof(descriptor_sets)),
                                            descriptor_sets, 0, nullptr);
     constants.flags = plan.flags;
+    if (GetSingleSampleNativeResolveShader(plan.shader) == NativeResolveShader::kColorUnorm &&
+        target.texture && texture_cache.IsTextureContentRedBlueSwapped(target.texture)) {
+      constants.flags |= kNativeResolveFlagTextureSwapRedBlue;
+    }
     if (write_memory && i == 0) {
       constants.flags |= plan.memory_flags;
     }
@@ -9450,6 +12747,9 @@ void VulkanRenderTargetCache::PerformNativeResolve(VulkanTextureCache& texture_c
     if (written[i] && plan.targets[i].texture) {
       if (!debug_reload) {
         texture_cache.EndNativeResolveWrite(plan.targets[i]);
+      }
+      if (GetSingleSampleNativeResolveShader(plan.shader) != NativeResolveShader::kColorUnorm) {
+        texture_cache.ClearTextureContentRedBlueSwapped(plan.targets[i].texture);
       }
       ++written_count;
     }

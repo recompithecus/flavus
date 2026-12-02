@@ -11,6 +11,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <set>
@@ -675,10 +676,20 @@ class Shader {
     std::string message;
   };
 
+  // Fetch index derived before control flow: (index + c[offset]) * c[scale].
+  // Constants are float components, checked at the draw for exact integer
+  // addition and power-of-two scaling.
+  struct VertexIndexExpression {
+    bool valid = false;
+    uint32_t offset_constant = UINT32_MAX;
+    uint32_t scale_constant = UINT32_MAX;
+  };
+
   struct VertexBinding {
     struct Attribute {
       // Fetch instruction with all parameters.
       ParsedVertexFetchInstruction fetch_instr;
+      VertexIndexExpression index_expression;
     };
 
     // Index within the vertex binding listing.
@@ -859,6 +870,10 @@ class Shader {
   // All vertex bindings used in the shader.
   const std::vector<VertexBinding>& vertex_bindings() const { return vertex_bindings_; }
 
+  // Vertex fetches precede control flow and use proved input-index
+  // expressions. Their constants and buffer bounds are checked at the draw.
+  bool has_static_vertex_addresses() const { return has_static_vertex_addresses_; }
+
   // All texture bindings used in the shader.
   const std::vector<TextureBinding>& texture_bindings() const { return texture_bindings_; }
 
@@ -879,6 +894,13 @@ class Shader {
   // c# registers used as the addend in MAD operations to eA.
   const std::set<uint32_t>& memexport_stream_constants() const {
     return memexport_stream_constants_;
+  }
+  bool has_static_memexport_addresses() const { return has_static_memexport_addresses_; }
+  // For X, Z and W of each address MAD, two possible zero factors. UINT32_MAX
+  // is literal zero, UINT32_MAX - 1 is unproved; other values name float
+  // constant components in this shader's bank. Y is bounded by the shader.
+  const std::vector<std::array<uint32_t, 6>>& memexport_address_zero_factors() const {
+    return memexport_address_zero_factors_;
   }
 
   // Labels that jumps (explicit or from loops) can be done to.
@@ -1011,6 +1033,10 @@ class Shader {
   // translation modifications in this case), also some info needed for drawing
   // is collected during the ucode analysis.
   bool is_ucode_analyzed_ = false;
+  bool has_static_vertex_addresses_ = true;
+  std::array<VertexIndexExpression, 64 * 4> vertex_index_registers_{};
+  VertexIndexExpression previous_vfetch_index_expression_;
+  uint32_t static_vertex_fetch_cf_bound_ = UINT32_MAX;
 
   std::string ucode_disassembly_;
   std::vector<VertexBinding> vertex_bindings_;
@@ -1042,6 +1068,8 @@ class Shader {
   std::unordered_map<uint64_t, Translation*> translations_;
 
   uint32_t ucode_storage_index_ = UINT32_MAX;
+  bool has_static_memexport_addresses_ = true;
+  std::vector<std::array<uint32_t, 6>> memexport_address_zero_factors_;
 
  private:
   void GatherExecInformation(const ParsedExecInstruction& instr,
@@ -1057,6 +1085,9 @@ class Shader {
   void GatherAluInstructionInformation(const ucode::AluInstruction& op, uint32_t exec_cf_index,
                                        string::StringBuffer& ucode_disasm_buffer);
   void GatherOperandInformation(const InstructionOperand& operand);
+  VertexIndexExpression GetVertexIndexExpression(const InstructionOperand& operand,
+                                                 uint32_t component) const;
+  void InvalidateVertexIndexRegisters(const InstructionResult& result);
   void GatherFetchResultInformation(const InstructionResult& result);
   void GatherAluResultInformation(const InstructionResult& result, uint32_t exec_cf_index);
 };

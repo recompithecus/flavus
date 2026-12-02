@@ -15,6 +15,7 @@
 #include <atomic>
 
 #include <rex/audio/xma/context.h>
+#include <rex/audio/thread_priority.h>
 #include <rex/audio/xma/decoder.h>
 #include <rex/audio/xma/helpers.h>
 #include <rex/dbg.h>
@@ -44,6 +45,24 @@ using stream::BitStream;
 
 const uint32_t XmaContext::kBitsPerPacketHeader;
 const uint32_t XmaContext::kOutputMaxSizeBytes;
+
+namespace {
+
+// A context cleared or released for reuse starts a new stream. The decoder
+// keeps the previous stream's state (the overlap of its last frame, the length
+// of its last block), and PrepareDecoder only reopens it when the rate or the
+// channel count changes, so a new sound at the same format began with the end
+// of the old one mixed in: short effects started with a fragment of whatever
+// the context played before. Flushing makes it start as a freshly opened
+// decoder (the xmaframes flush in wmaprodec.c). The codec opens lazily on the
+// first decode, and flushing one that is not open is invalid.
+void ResetDecoder(AVCodecContext* av_context) {
+  if (av_context && avcodec_is_open(av_context)) {
+    avcodec_flush_buffers(av_context);
+  }
+}
+
+}  // namespace
 
 XmaContext::XmaContext()
     : work_completion_event_(rex::thread::Event::CreateAutoResetEvent(false)) {}
@@ -100,6 +119,11 @@ bool XmaContext::Work() {
   }
 
   std::lock_guard<std::mutex> lock(lock_);
+  // A synchronous kick or cancellation may finish while we wait for the
+  // context lock. Only the caller that still owns enabled work may decode.
+  if (!is_allocated() || !is_enabled()) {
+    return false;
+  }
   set_is_enabled(false);
 
   auto context_ptr = memory()->TranslateVirtual(guest_ptr());
@@ -108,6 +132,22 @@ bool XmaContext::Work() {
 
   if (!data.output_buffer_valid) {
     return true;
+  }
+
+  // A new stream starts on a silent output buffer. EA's sound engine (seen in
+  // Need for Speed: Most Wanted, which shares it) kicks a new sound before its
+  // input buffers are set: that pass writes nothing and invalidates the output
+  // (the game needs that, or the sound never starts), and the game then reads
+  // blocks the decoder has not written yet. On a context's first use they are
+  // zero; on a reused one they still held the previous sound, a fragment of it
+  // in front of the new one, whose read pointer stays ahead for the rest.
+  if (!output_cleared_since_clear_ && data.output_buffer_ptr) {
+    output_cleared_since_clear_ = true;
+    if (uint8_t* output = memory()->TranslatePhysical(data.output_buffer_ptr)) {
+      std::memset(output, 0,
+                  std::min<size_t>(size_t(data.output_buffer_block_count) * kOutputBytesPerBlock,
+                                   kOutputMaxSizeBytes));
+    }
   }
 
   memory::RingBuffer output_rb = PrepareOutputRingBuffer(&data);
@@ -137,6 +177,7 @@ bool XmaContext::Work() {
   while (remaining_subframe_blocks_in_output_buffer_ >= minimum_subframe_decode_count) {
     Decode(&data);
     Consume(&output_rb, &data);
+    rex_audio_yield_realtime_budget();
 
     if (!data.IsAnyInputBufferValid() || data.error_status == 4) {
       break;
@@ -191,6 +232,8 @@ void XmaContext::ClearLocked(XMA_CONTEXT_DATA* data) {
   current_frame_remaining_subframes_ = 0;
   loop_frame_output_limit_ = 0;
   loop_start_skip_pending_ = false;
+  output_cleared_since_clear_ = false;
+  ResetDecoder(av_context_);
 }
 
 void XmaContext::Disable() {
@@ -205,6 +248,11 @@ void XmaContext::Release() {
   set_is_allocated(false);
   auto context_ptr = memory()->TranslateVirtual(guest_ptr());
   std::memset(context_ptr, 0, sizeof(XMA_CONTEXT_DATA));
+  current_frame_remaining_subframes_ = 0;
+  loop_frame_output_limit_ = 0;
+  loop_start_skip_pending_ = false;
+  output_cleared_since_clear_ = false;
+  ResetDecoder(av_context_);
 }
 
 void XmaContext::SwapInputBuffer(XMA_CONTEXT_DATA* data) {
@@ -380,27 +428,38 @@ kPacketInfo XmaContext::GetPacketInfo(uint8_t* packet, uint32_t frame_offset) {
 
 void XmaContext::StoreContextMerged(const XMA_CONTEXT_DATA& data,
                                     const XMA_CONTEXT_DATA& initial_data, uint8_t* context_ptr) {
-  XMA_CONTEXT_DATA fresh(context_ptr);
-
-  fresh.loop_count = data.loop_count;
-  fresh.output_buffer_write_offset = data.output_buffer_write_offset;
+  uint32_t mask = 31u << 27;
+  uint32_t value = uint32_t(data.output_buffer_write_offset) << 27;
+  if (data.loop_count != initial_data.loop_count) {
+    mask |= 255u << 12;
+    value |= uint32_t(data.loop_count) << 12;
+  }
   if (initial_data.input_buffer_0_valid && !data.input_buffer_0_valid) {
-    fresh.input_buffer_0_valid = 0;
+    mask |= 1u << 20;
   }
   if (initial_data.input_buffer_1_valid && !data.input_buffer_1_valid) {
-    fresh.input_buffer_1_valid = 0;
+    mask |= 1u << 21;
   }
-
+  // Never write the consumer's read offset (word 9) or resource pointers.
+  // The mixer can advance while a native decode is still producing samples.
+  XMA_CONTEXT_DATA::UpdateWord(context_ptr, 0, mask, value);
   if (initial_data.output_buffer_valid && !data.output_buffer_valid) {
-    fresh.output_buffer_valid = 0;
+    XMA_CONTEXT_DATA::UpdateWord(context_ptr, 1, 1u << 31, 0);
   }
-
-  fresh.input_buffer_read_offset = data.input_buffer_read_offset;
-  fresh.error_status = data.error_status;
-  fresh.current_buffer = data.current_buffer;
-  fresh.output_buffer_read_offset = data.output_buffer_read_offset;
-
-  fresh.Store(context_ptr);
+  mask = 0;
+  value = 0;
+  if (data.input_buffer_read_offset != initial_data.input_buffer_read_offset) {
+    mask |= 0x03FFFFFFu;
+    value |= uint32_t(data.input_buffer_read_offset);
+  }
+  if (data.error_status != initial_data.error_status) {
+    mask |= 31u << 26;
+    value |= uint32_t(data.error_status) << 26;
+  }
+  XMA_CONTEXT_DATA::UpdateWord(context_ptr, 2, mask, value);
+  if (data.current_buffer != initial_data.current_buffer) {
+    XMA_CONTEXT_DATA::UpdateWord(context_ptr, 4, 1u << 31, uint32_t(data.current_buffer) << 31);
+  }
 }
 
 void XmaContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* data) {

@@ -15,9 +15,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.3.0)"
+        description: "Release tag (e.g. v0.0.7.1)"
         required: true
-        default: "v0.0.0-test"
+        default: "v0.0.7.1"
       draft:
         description: "Create the GitHub release as a draft"
         type: boolean
@@ -30,6 +30,54 @@ env:
   LLVM_VERSION: "20.1.8"
 
 jobs:
+  checks:
+    name: Release preparation checks
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Check updates, installed settings and Steam shortcuts
+        run: |
+          python3 tools/bench/launcher_patch_check.py
+          python3 tools/bench/launcher_update_check.py
+          python3 tools/bench/steam_shortcut_check.py
+          python3 tools/bench/xiso_extract_check.py
+      - name: Check Modkit packages and native progress accounting
+        run: |
+          python3 -m unittest discover -s modkit/tests -p 'test_*.py'
+          python3 tools/bench/native_progress_check.py
+
+  # ---------------------------------------------------------------- Shaders
+  # The shader set for Windows packages: every shader translated ahead of
+  # time on a Steam Deck, then the hand-written replacements (glslang is
+  # readily available here, not on the Windows runners). The game serves the
+  # translations only where the translator and the GPU configuration match
+  # the ones they were made with, and translates at runtime everywhere else.
+  shaders:
+    name: Shader set
+    needs: checks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the shader set matches the translator
+        run: python3 tools/native-renderer/check_translated_set.py
+      - name: Build the shader set
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y glslang-tools
+          mkdir -p native_shaders
+          tar -C native_shaders -xJf tools/native-renderer/translated_shaders.tar.xz
+          python3 tools/native-renderer/native_shaders/build_native_shaders.py \
+            native_shaders 0000400000000001
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-shaders
+          path: native_shaders
+
   # ---------------------------------------------------------------- Windows
   # Each platform is built twice: the default package for x86-64-v3 CPUs
   # (AVX2, BMI2 and FMA: Intel Haswell, AMD Excavator or Zen, and newer) and
@@ -37,7 +85,8 @@ jobs:
   # (0xc0000142 on Windows, #28). build_variant.txt tells the launcher which
   # one is installed, so its updater keeps fetching the right package.
   windows:
-    name: Windows x64 ${{ matrix.march }} (clang / Vulkan + D3D12)
+    name: Windows x64 ${{ matrix.march }} (clang / Vulkan + D3D12 + D3D11)
+    needs: shaders
     runs-on: windows-latest
     strategy:
       matrix:
@@ -51,6 +100,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          architecture: x64
+
       - name: Install LLVM/Clang ${{ env.LLVM_VERSION }}
         shell: pwsh
         run: |
@@ -62,25 +116,38 @@ jobs:
       - name: Install Ninja
         run: choco install ninja -y --no-progress
 
-      - name: Configure (game + SDK, Vulkan + D3D12)
+      - name: Configure (game + SDK, Vulkan + D3D12 + experimental D3D11)
         shell: pwsh
         working-directory: simpsons
         run: |
           cmake --preset win-amd64-relwithdebinfo `
             -DREXSDK_DIR="$env:GITHUB_WORKSPACE/tools/rexglue-sdk" `
+            -DSIMPSONS_MODKIT_TOOLS=ON `
+            -DREXGLUE_USE_D3D11=ON `
+            -DREXGLUE_ENABLE_LTO=ON `
             -DSIMPSONS_X86_MARCH=${{ matrix.march }} `
             "-DCMAKE_C_FLAGS=-march=${{ matrix.march }}" "-DCMAKE_CXX_FLAGS=-march=${{ matrix.march }}"
 
       - name: Build simpsons.exe
         working-directory: simpsons
-        run: cmake --build --preset win-amd64-relwithdebinfo --target simpsons
+        run: cmake --build --preset win-amd64-relwithdebinfo --target simpsons modkit_streams
 
-      - name: Build extract-xiso
+      - name: Check native GPU hooks in the linked Windows executable
         shell: pwsh
         run: |
-          cmake -S tools/extract-xiso -B tools/extract-xiso/build -G Ninja `
-            -DCMAKE_C_COMPILER=clang "-DCMAKE_C_FLAGS=-DWIN32 -Wno-deprecated-declarations"
-          cmake --build tools/extract-xiso/build
+          # A PE image has no symbol table for llvm-nm: read the linker's map.
+          python tools/native-renderer/check_gpu_hook_linkage.py `
+            --binary simpsons/out/build/win-amd64-relwithdebinfo/simpsons.exe `
+            --map simpsons/out/build/win-amd64-relwithdebinfo/simpsons.map
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Stage verified upstream Windows extractor
+        shell: pwsh
+        run: |
+          python tools/launcher/stage_windows_extractor.py "$env:RUNNER_TEMP/extract-xiso"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python tools/bench/windows_extractor_check.py --package "$env:RUNNER_TEMP/extract-xiso"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
 
       - name: Stamp launcher version from release tag
         shell: pwsh
@@ -110,12 +177,11 @@ jobs:
           # any other program.
           python -m pip install --upgrade pip
           $env:PYINSTALLER_COMPILE_BOOTLOADER = "1"
-          python -m pip install --no-binary pyinstaller pyinstaller
-          if ($LASTEXITCODE -ne 0) {
-            Write-Warning "Compiling the PyInstaller bootloader failed; using the prebuilt one"
-            python -m pip install pyinstaller
-            if ($LASTEXITCODE -ne 0) { exit 1 }
-          }
+          # A cached wheel skips the source build even with the environment
+          # variable set. Fail if compilation fails instead of shipping the
+          # prebuilt bootloader that this step was meant to replace.
+          python -m pip install --force-reinstall --no-cache-dir --no-binary pyinstaller "pyinstaller==6.22.3"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           python -m pip install PySide6
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
@@ -147,6 +213,12 @@ jobs:
             --version-file version_info.txt --add-data "launcher/ui;ui" launcher/launcher.py
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
+      - name: Build separate Modkit entry
+        shell: pwsh
+        run: |
+          python tools/launcher/build_modkit_entry.py dist --cc clang-cl --windows
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
       - name: Fetch ffmpeg (launcher artwork)
         shell: pwsh
         run: |
@@ -156,6 +228,12 @@ jobs:
           $ff = Get-ChildItem "$env:RUNNER_TEMP\ff" -Recurse -Filter ffmpeg.exe | Select-Object -First 1
           Copy-Item $ff.FullName "ffmpeg.exe" -Force
 
+      # Next to simpsons.exe, where the game looks for it without a setting.
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-shaders
+          path: release/native_shaders
+
       - name: Package
         shell: pwsh
         run: |
@@ -163,6 +241,18 @@ jobs:
           $bd = "simpsons/out/build/win-amd64-relwithdebinfo"
           New-Item -ItemType Directory -Force release | Out-Null
           Copy-Item "$bd/simpsons.exe"                 release/
+          # The launcher reads this beside the game to know that it can
+          # load mods; without it mods cannot be enabled.
+          Copy-Item "$bd/simpsons-modkit.json"         release/
+          Copy-Item "$bd/modkit/modkit_streams.exe"     release/
+          # Hybrid-laptop hints must be exported by the game process itself.
+          $exports = (llvm-readobj --coff-exports "$bd/simpsons.exe") -join "`n"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          foreach ($symbol in @("NvOptimusEnablement", "AmdPowerXpressRequestHighPerformance")) {
+            if ($exports -notmatch "Name: $symbol(\r?\n|$)") {
+              throw "The game is missing its $symbol export"
+            }
+          }
           Copy-Item "$bd/*.dll"                         release/ -ErrorAction SilentlyContinue
           # REXSDK_DIR's add_subdirectory build does NOT colocate the SDK's
           # DLLs with the game exe -- they land in the SDK's own out dir
@@ -171,20 +261,32 @@ jobs:
           # real CI run: rexruntimerd.dll was silently missing from the
           # package (Copy-Item on a non-matching wildcard doesn't error).
           Copy-Item "tools/rexglue-sdk/out/win-amd64/*.dll" release/ -ErrorAction SilentlyContinue
-          Copy-Item "tools/extract-xiso/build/extract-xiso.exe" release/
+          $extractor = "$env:RUNNER_TEMP/extract-xiso"
+          Copy-Item "$extractor/extract-xiso.exe" release/
+          Copy-Item "$extractor/extract-xiso-runtime" release/ -Recurse -Force
+          Copy-Item "$extractor/extract-xiso-source.json" release/
+          New-Item -ItemType Directory -Force release/licenses | Out-Null
+          Copy-Item "$extractor/licenses/extract-xiso" release/licenses/ -Recurse -Force
+          python tools/launcher/stage_windows_extractor.py release --verify
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           Copy-Item "dist/simpsons-launcher.exe"        release/
+          Copy-Item "dist/simpsons-modkit.exe"          release/
           Copy-Item "ffmpeg.exe"                         release/
           Copy-Item "README.md"                         release/
+          Copy-Item "LICENSE"                           release/
           Set-Content release/build_variant.txt -Encoding ascii -Value "${{ matrix.march }}"
-          Set-Content release/simpsons.toml -Encoding utf8 -Value @(
-            '# The Simpsons Game - runtime configuration (edit these via the launcher)',
-            'gpu_allow_invalid_fetch_constants = false',
-            'gpu_shader_max_cf_iterations = 0')
+          python tools/native-renderer/write_runtime_defaults.py release/simpsons.toml windows
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (-not (Test-Path "release/native_shaders/translator_version.txt")) {
+            Write-Error "The shader set is missing from the package"
+            exit 1
+          }
 
           # Fail here, not for a player after download, if a required file
           # never made it into the package (Copy-Item on a non-matching
           # wildcard is silent, so this is the only real check we get).
-          $required = @("simpsons.exe", "extract-xiso.exe", "simpsons-launcher.exe", "ffmpeg.exe", "rexruntimerd.dll", "build_variant.txt")
+          $required = @("simpsons.exe", "simpsons-modkit.json", "modkit_streams.exe", "extract-xiso.exe", "simpsons-launcher.exe", "simpsons-modkit.exe", "ffmpeg.exe", "rexruntimerd.dll", "build_variant.txt", "LICENSE")
+          $required += @("extract-xiso-runtime/extract-xiso.exe", "extract-xiso-runtime/VCRUNTIME140.dll", "extract-xiso-source.json", "licenses/extract-xiso/LICENSE.TXT")
           $required += (Get-ChildItem "$bd" -Filter "*.dll" -Name -ErrorAction SilentlyContinue)
           $required += (Get-ChildItem "tools/rexglue-sdk/out/win-amd64" -Filter "*.dll" -Name -ErrorAction SilentlyContinue)
           $required = $required | Select-Object -Unique
@@ -205,6 +307,7 @@ jobs:
   # Best-effort; mirrors the documented Linux build. Uses the Vulkan backend.
   linux:
     name: Linux x64 ${{ matrix.march }} (clang / Vulkan)
+    needs: checks
     runs-on: ubuntu-24.04
     strategy:
       matrix:
@@ -230,19 +333,41 @@ jobs:
             libxcursor-dev libxi-dev libxfixes-dev libxss-dev \
             libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev wayland-protocols libudev-dev \
-            libasound2-dev libpulse-dev libpipewire-0.3-dev glslang-tools
+            libasound2-dev libpulse-dev libpipewire-0.3-dev libdbus-1-dev glslang-tools \
+            libxcb-cursor0 libnss3 python3-venv
 
       - name: Configure (game + SDK, Vulkan)
         working-directory: simpsons
         run: |
           cmake --preset linux-amd64-relwithdebinfo \
             -DREXSDK_DIR="$GITHUB_WORKSPACE/tools/rexglue-sdk" \
+            -DSIMPSONS_MODKIT_TOOLS=ON \
+            -DSDL_DBUS=ON \
+            -DREXGLUE_ENABLE_LTO=ON \
             -DSIMPSONS_X86_MARCH=${{ matrix.march }} \
             "-DCMAKE_C_FLAGS=-march=${{ matrix.march }}" "-DCMAKE_CXX_FLAGS=-march=${{ matrix.march }}"
 
       - name: Build simpsons
         working-directory: simpsons
-        run: cmake --build --preset linux-amd64-relwithdebinfo --target simpsons
+        run: cmake --build --preset linux-amd64-relwithdebinfo --target simpsons modkit_streams
+
+      - name: Check native animation lookup and high-FPS handlers
+        run: |
+          python3 tools/bench/animation_catalog_check.py --cxx clang++-20 \
+            --output "$RUNNER_TEMP/animation-catalog-check"
+          python3 tools/bench/camera_input_check.py --cxx clang++-20 \
+            --output "$RUNNER_TEMP/camera-input-check"
+          python3 tools/bench/physics_keyframes_check.py --cxx clang++-20 \
+            --output "$RUNNER_TEMP/physics-keyframes-check"
+
+      - name: Check native GPU hooks in the linked Linux executable
+        run: |
+          # llvm.sh does not always install llvm-nm-20; binutils nm reads the
+          # same symbol table of the final (not LTO bitcode) executable.
+          nm_tool=$(command -v llvm-nm-20 || command -v llvm-nm || command -v nm)
+          python3 tools/native-renderer/check_gpu_hook_linkage.py \
+            --binary simpsons/out/build/linux-amd64-relwithdebinfo/simpsons \
+            --nm "$nm_tool"
 
       - name: Build extract-xiso
         run: |
@@ -266,6 +391,10 @@ jobs:
           bd="simpsons/out/build/linux-amd64-relwithdebinfo"
           mkdir -p release
           cp "$bd/simpsons" release/
+          # The launcher reads this beside the game to know that it can
+          # load mods; without it mods cannot be enabled.
+          cp "$bd/simpsons-modkit.json" release/
+          cp "$bd/modkit/modkit_streams" release/
           # REXSDK_DIR's add_subdirectory build does NOT colocate the SDK's
           # shared libs with the game executable -- they land in the SDK's
           # own out dir (relative to tools/rexglue-sdk, not $bd) regardless
@@ -276,21 +405,38 @@ jobs:
           cp tools/rexglue-sdk/out/linux-amd64/*.so* release/ 2>/dev/null || true
           cp tools/extract-xiso/build/extract-xiso release/
           cp -r launcher release/launcher
-          cp README.md release/
-          # Native replacement shaders for the most expensive passes, used by
-          # the runtime from native_shaders next to the executable (sets for
-          # 1x and 2x internal resolution; bit-identical to the translation).
-          python3 tools/native-renderer/native_shaders/build_native_shaders.py \
-            release/native_shaders 0000400000000001
+          # Keep the native window independent of Steam Runtime's Python and
+          # the player's installed packages. The shell entry point prefers it.
+          python3 -m venv "$RUNNER_TEMP/launcher-build"
+          "$RUNNER_TEMP/launcher-build/bin/python" -m pip install \
+            -r tools/launcher/requirements-linux.txt
+          "$RUNNER_TEMP/launcher-build/bin/python" tools/launcher/build_linux.py release/launcher
+          cp README.md LICENSE release/
+          # A launcher from before 0.0.7.0 updates launcher.py and ui/ only.
+          # launcher.py imports these modules from ui/modules when they are
+          # not beside it, so it still starts after that update and can fetch
+          # the files the old updater left out.
+          mkdir -p release/launcher/ui/modules
+          for module in launcher/*.py; do
+            [ "$(basename "$module")" = launcher.py ] || cp "$module" release/launcher/ui/modules/
+          done
+          # Older launchers already update launcher/ui, but do not copy new
+          # top-level folders. Keep the shader assets there so the first
+          # update from those versions receives them too.
+          mkdir -p release/launcher/ui/native_shaders
           # Every other shader, translated ahead of time on a Steam Deck
           # (tools/native-renderer/build_translated_set.sh): served only where
           # the translator source and the GPU configuration match the ones it
           # was made with, translated at runtime everywhere else.
           if [ -f tools/native-renderer/translated_shaders.tar.xz ]; then
-            tar -C release/native_shaders -xJf tools/native-renderer/translated_shaders.tar.xz
+            tar -C release/launcher/ui/native_shaders -xJf tools/native-renderer/translated_shaders.tar.xz
           fi
+          # Build replacements last so an older module in the translated
+          # archive cannot overwrite the current shader source.
+          python3 tools/native-renderer/native_shaders/build_native_shaders.py \
+            release/launcher/ui/native_shaders 0000400000000001
           printf '%s\n' "${{ matrix.march }}" > release/build_variant.txt
-          printf '# The Simpsons Game - runtime configuration (edit these via the launcher)\ngpu_allow_invalid_fetch_constants = false\ngpu_shader_max_cf_iterations = 0\n' > release/simpsons.toml
+          python3 tools/native-renderer/write_runtime_defaults.py release/simpsons.toml
 
           # launcher.py's DEFAULT_CONFIG assumes the nested dev-tree layout
           # (simpsons/out/build/.../simpsons, tools/extract-xiso/build/...).
@@ -302,8 +448,16 @@ jobs:
 
           # One obvious double-clickable/runnable entry point at the top of
           # the download, so a player never has to know the internal layout.
-          printf '#!/bin/sh\ncd "$(dirname "$0")/launcher" && exec ./simpsons-launcher.sh\n' > release/Play.sh
+          printf '#!/bin/sh\ncd "$(dirname "$0")/launcher" && exec ./simpsons-launcher.sh "$@"\n' > release/Play.sh
           chmod +x release/Play.sh
+          printf '#!/bin/sh\ncd "$(dirname "$0")/launcher" && exec ./simpsons-modkit.sh "$@"\n' > release/Modkit.sh
+          chmod +x release/Modkit.sh release/launcher/simpsons-modkit.sh
+          test -x release/launcher/simpsons-modkit
+          test -x release/modkit_streams
+          test -s release/simpsons-modkit.json
+          test -f release/launcher/ui/modules/mod_packages.py
+          test -f release/launcher/ui/modules/xiso_extract.py
+          test -f release/launcher/ui/bundled-mods/euphoria.ragdolls/mod.json
 
           # The runtime lib pulls in libTracyClient.so as a NEEDED entry it
           # doesn't actually use symbols from; loading two copies of Tracy
@@ -331,10 +485,96 @@ jobs:
           name: ${{ matrix.artifact }}
           path: TheSimpsonsGame-Recompiled-Linux-x64${{ matrix.suffix }}.tar.gz
 
+  # ---------------------------------------------------------------- Android
+
+  android:
+    name: Android ARM64 (release APK)
+    needs: checks
+    runs-on: ubuntu-24.04
+    env:
+      RECOMP_ANDROID_SIGNING_STORE_PASSWORD: ${{ secrets.ANDROID_SIGNING_STORE_PASSWORD }}
+      RECOMP_ANDROID_SIGNING_KEY_ALIAS: ${{ secrets.ANDROID_SIGNING_KEY_ALIAS }}
+      RECOMP_ANDROID_SIGNING_KEY_PASSWORD: ${{ secrets.ANDROID_SIGNING_KEY_PASSWORD }}
+      # The certificate every released APK has used (0.0.7.0 onward). Installed
+      # copies only update from an APK signed with it; check_apk.py pins it.
+      RECOMP_ANDROID_SIGNING_CERT_SHA256: ${{ secrets.ANDROID_SIGNING_CERT_SHA256 }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version matches the release tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          tag = os.environ['TAG'].removeprefix('v')
+          text = open('android/app/build.gradle', encoding='utf-8').read()
+          name = re.search(r"versionName '([^']+)'", text).group(1)
+          if name != tag:
+              raise SystemExit(f'android/app/build.gradle has versionName {name}, but the release tag is {tag}')
+          PY
+      # The runner context is not available in a job's env, only in its steps.
+      - name: Signing key location
+        run: echo "RECOMP_ANDROID_SIGNING_STORE_FILE=$RUNNER_TEMP/simpsons-release.keystore" >> "$GITHUB_ENV"
+      - name: Prepare the signing key
+        env:
+          SIGNING_STORE_BASE64: ${{ secrets.ANDROID_SIGNING_STORE_BASE64 }}
+        run: |
+          python3 - <<'PY'
+          import base64, os
+          from pathlib import Path
+          required = ['SIGNING_STORE_BASE64', 'RECOMP_ANDROID_SIGNING_STORE_PASSWORD',
+                      'RECOMP_ANDROID_SIGNING_KEY_ALIAS', 'RECOMP_ANDROID_SIGNING_KEY_PASSWORD',
+                      'RECOMP_ANDROID_SIGNING_CERT_SHA256']
+          if any(not os.environ.get(name) for name in required):
+              raise SystemExit('Configure all Android signing secrets listed in android/README.md.')
+          path = Path(os.environ['RECOMP_ANDROID_SIGNING_STORE_FILE'])
+          with path.open('xb') as stream:
+              os.chmod(path, 0o600)
+              stream.write(base64.b64decode(os.environ['SIGNING_STORE_BASE64'], validate=True))
+          PY
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      # Its default packages are "tools platform-tools", and current SDK
+      # repositories no longer have "tools": sdkmanager then fails before the build.
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+      - name: Install native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build glslang-tools
+          sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;29.0.14206865'
+      - name: Build and verify the release APK
+        env:
+          ANDROID_BUILD_JOBS: '4'
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
+          tools/android/build.sh release
+          python3 tools/android/check_apk.py android/app/build/outputs/apk/release/app-release.apk \
+            --release --build-tools "$ANDROID_HOME/build-tools/36.0.0" \
+            --readelf "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" \
+            --native-manifest android/.cxx/native-arm64/jniLibs/native-libraries.json
+          cp android/app/build/outputs/apk/release/app-release.apk TheSimpsonsGame-Recompiled-Android-arm64.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-arm64
+          path: TheSimpsonsGame-Recompiled-Android-arm64.apk
+          if-no-files-found: error
+      - name: Remove the temporary signing key
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          Path(os.environ['RECOMP_ANDROID_SIGNING_STORE_FILE']).unlink(missing_ok=True)
+          PY
+
   # ---------------------------------------------------------------- Release
   release:
     name: GitHub release (latest, non-prerelease)
-    needs: [windows, linux]
+    needs: [windows, linux, android]
     runs-on: ubuntu-latest
     steps:
       # Only the release notes are needed from the repository.
@@ -342,9 +582,16 @@ jobs:
         with:
           sparse-checkout: .github
 
+      # The packages only (not the shader set the Windows packages include).
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+          pattern: "*-x64*"
+      # The APK the Android app's own updater looks for (the first .apk asset).
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-arm64
+          path: artifacts/android-arm64
 
       # Always a full release marked "latest" on publish — never a prerelease.
       # The launcher's update checker uses /releases/latest, which ignores
@@ -353,6 +600,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag }}
+          target_commitish: ${{ github.sha }}
           name: The Simpsons Game — Recompiled ${{ inputs.tag }}
           draft: ${{ inputs.draft }}
           prerelease: false
@@ -368,7 +616,9 @@ jobs:
         uses: geekyeggo/delete-artifact@v5
         with:
           name: |
+            native-shaders
             windows-x64
             windows-x64-noavx2
             linux-x64
             linux-x64-noavx2
+            android-arm64
